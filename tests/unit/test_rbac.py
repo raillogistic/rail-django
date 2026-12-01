@@ -65,6 +65,27 @@ def test_assign_role_respects_max_users():
 
 
 @pytest.mark.django_db
+def test_register_role_syncs_group_perms_once(django_assert_num_queries):
+    from django.contrib.auth.models import Group
+
+    manager = RoleManager()
+    role = RoleDefinition(
+        name="sync_once_role",
+        description="",
+        role_type=RoleType.BUSINESS,
+        permissions=["auth.view_user", "auth.add_group", "test_app.view_category", "x.missing"],
+    )
+    manager.register_role(role)
+    codenames = set(
+        Group.objects.get(name="sync_once_role").permissions.values_list("codename", flat=True)
+    )
+    assert codenames == {"view_user", "add_group", "view_category"}
+
+    with django_assert_num_queries(0):
+        manager.register_role(role)
+
+
+@pytest.mark.django_db
 def test_require_role_decorator_blocks_missing_role():
     user = User.objects.create_user(username="plain_user", password="pass12345")
     info = _InfoStub(user)

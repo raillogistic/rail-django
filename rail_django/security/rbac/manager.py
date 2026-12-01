@@ -55,6 +55,8 @@ class RoleManager(PermissionEvaluationMixin):
         self._permissions_cache: dict = {}
         self._role_hierarchy: dict[str, list[str]] = {}
         self._model_roles_registry: set[str] = set()
+        # role name -> permission keys last synced to its Django group in this process
+        self._synced_group_permissions: dict[str, set[tuple[str, str]]] = {}
         self._owner_resolvers: dict[str, Callable[[PermissionContext], bool]] = {}
         self._assignment_resolvers: dict[str, Callable[[PermissionContext], bool]] = {}
         self._context_resolver_version = 1
@@ -137,11 +139,19 @@ class RoleManager(PermissionEvaluationMixin):
 
     # --- Role Registration ---
 
-    def _ensure_group_for_role(self, role_name: str) -> None:
+    def _ensure_group_for_role(self, role_name: str, force: bool = False) -> None:
         """Ensure a Django Group exists for a role name and mirrors Django perms."""
         if not role_name:
             return
         if not django_apps.ready:
+            return
+        # Roles are re-registered once per model meta; skip the DB when nothing changed.
+        if (
+            not force
+            and role_name in self._synced_group_permissions
+            and self._synced_group_permissions[role_name]
+            == self._get_role_django_permission_keys(role_name)
+        ):
             return
         try:
             group_model = _get_group_model()
@@ -188,22 +198,21 @@ class RoleManager(PermissionEvaluationMixin):
         group, _ = group_model.objects.get_or_create(name=role_name)
 
         permission_keys = self._get_role_django_permission_keys(role_name)
-        permission_ids: list[int] = []
-        missing_permissions: list[str] = []
+        found: dict[tuple[str, str], int] = {}
+        if permission_keys:
+            # One query instead of one per permission; the cross product is filtered below.
+            for perm_id, app_label, codename in permission_model.objects.filter(
+                content_type__app_label__in={app for app, _ in permission_keys},
+                codename__in={code for _, code in permission_keys},
+            ).values_list("id", "content_type__app_label", "codename"):
+                found.setdefault((app_label, codename), perm_id)
 
-        for app_label, codename in sorted(permission_keys):
-            permission = (
-                permission_model.objects.filter(
-                    content_type__app_label=app_label,
-                    codename=codename,
-                )
-                .values_list("id", flat=True)
-                .first()
-            )
-            if permission is None:
-                missing_permissions.append(f"{app_label}.{codename}")
-                continue
-            permission_ids.append(permission)
+        permission_ids = [found[key] for key in sorted(permission_keys) if key in found]
+        missing_permissions = [
+            f"{app_label}.{codename}"
+            for app_label, codename in sorted(permission_keys)
+            if (app_label, codename) not in found
+        ]
 
         if missing_permissions:
             logger.debug(
@@ -213,12 +222,14 @@ class RoleManager(PermissionEvaluationMixin):
             )
 
         group.permissions.set(permission_ids)
+        self._synced_group_permissions[role_name] = permission_keys
 
     def sync_roles_to_groups(self) -> None:
         """Synchronize all known RBAC role names to Django groups."""
         role_names = set(self.system_roles.keys()) | set(self._roles_cache.keys())
         for role_name in role_names:
-            self._ensure_group_for_role(role_name)
+            # post_migrate/flush may have wiped groups, so always hit the DB here.
+            self._ensure_group_for_role(role_name, force=True)
 
     def register_role(self, role_definition: RoleDefinition) -> None:
         """Register a new role definition. Skips if role already exists."""
