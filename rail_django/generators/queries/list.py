@@ -21,6 +21,7 @@ except ImportError:
 
 from ...core.meta import get_model_graphql_meta
 from ...extensions.optimization import optimize_query
+from ..types.relation_counts import prefetch_relation_counts
 from .base import (
     RESERVED_QUERY_ARGS,
     QueryContext,
@@ -267,6 +268,9 @@ def generate_list_query(
                     "Unable to retrieve records. Check database migrations and configuration."
                 ) from exc
 
+        prefetch_relation_counts(
+            items, info, model, self.optimizer.analyzer, self._apply_tenant_scope
+        )
         return self._apply_field_masks(items, info, model)
 
     # Build arguments

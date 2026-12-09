@@ -14,6 +14,7 @@ from django.db import connections, models
 
 from ...core.meta import get_model_graphql_meta
 from ...extensions.optimization import optimize_query
+from ..types.relation_counts import prefetch_relation_counts
 from .base import (
     RESERVED_QUERY_ARGS,
     QueryContext,
@@ -453,6 +454,9 @@ def generate_paginated_query(
                 count_is_estimated=None,
             )
 
+            prefetch_relation_counts(
+                items, info, result_model, self.optimizer.analyzer, self._apply_tenant_scope
+            )
             items = self._apply_field_masks(items, info, model)
             return PaginatedResult(items=items, page_info=page_info)
 
@@ -507,6 +511,9 @@ def generate_paginated_query(
             count_is_estimated=count_is_estimated,
         )
 
+        prefetch_relation_counts(
+            items, info, result_model, self.optimizer.analyzer, self._apply_tenant_scope
+        )
         items = self._apply_field_masks(items, info, model)
         return PaginatedResult(items=items, page_info=page_info)
 

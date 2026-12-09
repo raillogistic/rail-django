@@ -13,6 +13,7 @@ from graphene_django import DjangoObjectType
 from ...utils.history import serialize_history_changes
 from .inheritance import inheritance_handler
 from ..introspector import ModelIntrospector
+from .relation_counts import get_cached_relation_count
 
 logger = logging.getLogger(__name__)
 
@@ -348,6 +349,9 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
             # Add count resolver for ManyToMany relation
             def make_count_resolver(field_name, related_model):
                 def count_resolver(self, info):
+                    cached = get_cached_relation_count(self, field_name)
+                    if cached is not None:
+                        return cached
                     related_obj = getattr(self, field_name)
                     queryset = related_obj.all()
                     queryset = apply_tenant_scope(
@@ -492,6 +496,9 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                     # For OneToOne, return 1 if exists, 0 if not
                     related_obj = getattr(self, accessor_name, None)
                     return 1 if related_obj else 0
+                cached = get_cached_relation_count(self, accessor_name)
+                if cached is not None:
+                    return cached
                 # For ManyToOne reverse relations, count the related objects
                 related_obj = getattr(self, accessor_name)
                 queryset = related_obj.all()
@@ -724,6 +731,9 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
         def make_gr_count_resolver(field_name, related_model, apply_tenant_scope):
             """Build count resolver for a GenericRelation field."""
             def count_resolver(self, info):
+                cached = get_cached_relation_count(self, field_name)
+                if cached is not None:
+                    return cached
                 # Use prefetch cache when available
                 if (
                     hasattr(self, "_prefetched_objects_cache")

@@ -247,6 +247,10 @@ def get_cached_schema(
         version=version,
     )
     overlay_payload = cache.get(overlay_key)
+    if overlay_payload is None:
+        # The static part is shared by every user, the overlay (permissions, mutations) is per
+        # user. A missing overlay is a cache miss: never serve placeholder "denied" permissions.
+        return None
     return _merge_schema_payload(static_payload, overlay_payload)
 
 

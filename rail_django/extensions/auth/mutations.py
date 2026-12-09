@@ -12,7 +12,7 @@ import graphene
 from django.conf import settings
 from django.contrib.auth import authenticate, get_user_model
 from django.contrib.auth.password_validation import validate_password
-from django.core.exceptions import ValidationError
+from django.core.exceptions import FieldError, ValidationError
 from django.utils import timezone
 
 from .cookies import set_auth_cookies, delete_auth_cookies
@@ -44,6 +44,29 @@ def _redact_auth_log_value(value: object) -> str:
     return text
 
 
+def authenticate_login(identifier: str, password: str):
+    """Authenticate by username, or by e-mail when the identifier is an address.
+
+    The e-mail is matched case-insensitively and only when exactly one account
+    uses it, so a shared address can never pick an arbitrary user.
+    """
+    user = authenticate(username=identifier, password=password)
+    if user is not None or "@" not in (identifier or ""):
+        return user
+    user_model = get_user_model()
+    try:
+        matches = list(
+            user_model._default_manager.filter(email__iexact=identifier.strip())[:2]
+        )
+    except FieldError:  # custom user model without an e-mail field
+        return None
+    if len(matches) != 1:
+        return None
+    return authenticate(
+        username=getattr(matches[0], user_model.USERNAME_FIELD), password=password
+    )
+
+
 class LoginMutation(graphene.Mutation):
     """
     Mutation for user login.
@@ -53,7 +76,9 @@ class LoginMutation(graphene.Mutation):
     """
 
     class Arguments:
-        username = graphene.String(required=True, description="Nom d'utilisateur")
+        username = graphene.String(
+            required=True, description="Nom d'utilisateur ou adresse e-mail"
+        )
         password = graphene.String(required=True, description="Mot de passe")
         device_id = graphene.String(description="ID unique du dispositif")
         device_name = graphene.String(description="Nom du dispositif")
@@ -74,7 +99,7 @@ class LoginMutation(graphene.Mutation):
         request = info.context
         try:
             # Authenticate the user
-            user = authenticate(username=username, password=password)
+            user = authenticate_login(username, password)
 
             if not user:
                 # Log failed login attempt
@@ -84,7 +109,7 @@ class LoginMutation(graphene.Mutation):
                     reason=f"Invalid credentials for username: {username}",
                 )
                 return AuthPayload(
-                    ok=False, errors=["Nom d'utilisateur ou mot de passe incorrect"]
+                    ok=False, errors=["Identifiant ou mot de passe incorrect"]
                 )
 
             if not user.is_active:

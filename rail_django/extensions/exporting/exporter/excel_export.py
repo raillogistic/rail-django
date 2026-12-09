@@ -254,10 +254,14 @@ class ExcelExportMixin:
             if progress_callback and processed % progress_every == 0:
                 progress_callback(processed)
 
+        # Django requires chunk_size for iterator() once relations (e.g. many-to-many fields)
+        # are prefetched; reuse the CSV exporter's setting.
+        chunk_size = int(self.export_settings.get("csv_chunk_size", 1000) or 1000)
+
         if group_by_accessor:
             groups: list[dict[str, Any]] = []
             group_index: dict[str, int] = {}
-            for instance in queryset.iterator():
+            for instance in queryset.iterator(chunk_size=chunk_size):
                 group_value = self.get_field_value(instance, group_by_accessor)
                 group_label = (
                     str(group_value)
@@ -283,7 +287,7 @@ class ExcelExportMixin:
                     row_fill = even_row_fill if (row_counter + 1) % 2 == 0 else odd_row_fill
                     write_data_row(instance, row_fill)
         else:
-            for instance in queryset.iterator():
+            for instance in queryset.iterator(chunk_size=chunk_size):
                 row_fill = even_row_fill if (row_counter + 1) % 2 == 0 else odd_row_fill
                 write_data_row(instance, row_fill)
 

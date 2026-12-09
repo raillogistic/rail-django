@@ -403,9 +403,30 @@ class ModelExporterBase:
             parts = resolved_accessor.split(".")
             value = instance
 
-            for part in parts:
+            for index, part in enumerate(parts):
                 if value is None:
                     return None
+
+                if isinstance(value, models.Manager) and not part.endswith("()"):
+                    # To-many hop (e.g. "lots.code"): read the rest of the path on each
+                    # related row and join the values.
+                    labels = []
+                    for item in value.all():
+                        item_value = item
+                        for item_part in parts[index:]:
+                            if item_value is None or (
+                                not self.allow_dunder_access and item_part.startswith("_")
+                            ):
+                                item_value = None
+                                break
+                            item_value = getattr(item_value, item_part, None)
+                            if callable(item_value):
+                                item_value = None
+                                break
+                        if item_value not in (None, ""):
+                            labels.append(str(item_value))
+                    value = ", ".join(labels)
+                    break
 
                 if part.endswith("()"):
                     if not self.allow_callables:
@@ -424,7 +445,8 @@ class ModelExporterBase:
                     if not hasattr(value, part):
                         return None
                     attr = getattr(value, part)
-                    if callable(attr):
+                    # Related managers are callable but are values here, not method calls.
+                    if callable(attr) and not isinstance(attr, models.Manager):
                         if not self.allow_callables:
                             return None
                         try:

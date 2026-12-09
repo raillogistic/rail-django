@@ -32,7 +32,12 @@ class QuerysetMixin:
                 normalized_parts.append(part)
                 continue
             normalized_parts.append(self._to_snake_case(part))
-        return "__".join(normalized_parts)
+        normalized_key = "__".join(normalized_parts)
+        # Graphene exposes the Python field `in_` as GraphQL `in`; the filter applicator
+        # only knows `in_`, so a raw JSON `in` would otherwise be silently ignored.
+        if normalized_key == "in":
+            return "in_"
+        return normalized_key
 
     def _normalize_where_input(self, filter_input: Any) -> Any:
         """Recursively normalize where input keys to snake_case."""

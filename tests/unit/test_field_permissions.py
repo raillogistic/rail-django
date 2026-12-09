@@ -217,3 +217,18 @@ def test_wildcard_rule_does_not_match_midstring_without_glob_alignment():
     assert unrelated_visibility == FieldVisibility.VISIBLE
     assert matching_visibility == FieldVisibility.HIDDEN
 
+
+def test_field_visibility_evaluates_policies_once(monkeypatch):
+    manager = FieldPermissionManager()
+    calls = []
+    monkeypatch.setattr(
+        manager, "_get_policy_override", lambda context: calls.append(context)
+    )
+    user = SimpleNamespace(is_authenticated=True, pk=7, is_superuser=False)
+
+    visibility, _ = manager.get_field_visibility(
+        FieldContext(user=user, field_name="name", model_class=Category)
+    )
+
+    assert visibility == FieldVisibility.VISIBLE
+    assert len(calls) == 1

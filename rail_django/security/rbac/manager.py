@@ -472,9 +472,6 @@ class RoleManager(PermissionEvaluationMixin):
             if schema_name:
                 schema_name = str(schema_name)
 
-        version = self._get_cache_version(user_id)
-        policy_version = policy_manager.get_version()
-        resolver_version = self._context_resolver_version
         hybrid_enabled = bool(
             get_setting(
                 "security_settings.enable_abac",
@@ -484,8 +481,12 @@ class RoleManager(PermissionEvaluationMixin):
         )
         if hybrid_enabled:
             # ABAC decisions can depend on request and runtime attributes, so the
-            # RBAC permission cache is not safe for hybrid evaluations.
+            # RBAC permission cache is not safe for hybrid evaluations. Checked
+            # first so no cache backend round trip is spent on an unused key.
             return None
+        version = self._get_cache_version(user_id)
+        policy_version = policy_manager.get_version()
+        resolver_version = self._context_resolver_version
         hybrid_strategy = str(
             get_setting(
                 "security_settings.hybrid_strategy",

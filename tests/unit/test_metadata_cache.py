@@ -38,6 +38,18 @@ class TestMetadataCaching(TestCase):
         # Should be called 3 times: version + static + overlay
         self.assertEqual(mock_cache.get.call_count, 3)
 
+    @override_settings(DEBUG=False)
+    @patch("rail_django.extensions.metadata.utils.cache")
+    def test_get_cached_schema_missing_overlay_is_a_miss(self, mock_cache):
+        """Static part cached by another user, no overlay for this one: recompute, never deny."""
+        mock_cache.get.side_effect = [
+            "12345",
+            {"app": "app", "model": "model", "fields": []},
+            None,
+        ]
+
+        self.assertIsNone(utils.get_cached_schema("app", "model", user_id="admin"))
+
     @override_settings(DEBUG=True)
     @patch("rail_django.extensions.metadata.utils.cache")
     def test_get_cached_schema_debug_true(self, mock_cache):

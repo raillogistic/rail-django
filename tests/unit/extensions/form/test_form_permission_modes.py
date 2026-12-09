@@ -62,7 +62,7 @@ def test_form_extractor_passes_create_mode_to_field_permission_checks(monkeypatc
         ("create", "test_app.add_product"),
         ("update", "test_app.change_product"),
         ("delete", "test_app.delete_product"),
-        ("view", "test_app.view_product"),
+        ("view", None),
     ],
 )
 def test_field_permission_manager_uses_rbac_and_operation_specific_codenames(
@@ -101,10 +101,13 @@ def test_field_permission_manager_uses_rbac_and_operation_specific_codenames(
     manager = field_permission_manager
     access_level = manager.get_field_access_level(context)
 
-    expected = (
-        FieldAccessLevel.READ if operation_type == "view" else FieldAccessLevel.WRITE
-    )
-    assert access_level == expected
+    if permission_name is None:
+        # Reads fall back to READ whatever view_<model> says, so RBAC/ABAC is
+        # not evaluated per field just to be ignored.
+        assert access_level == FieldAccessLevel.READ
+        assert role_calls == []
+        return
+    assert access_level == FieldAccessLevel.WRITE
     assert role_calls
     assert role_calls[0][0] == permission_name
     assert role_calls[0][1] == operation_type

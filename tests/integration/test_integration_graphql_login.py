@@ -164,3 +164,38 @@ def test_login_error_logs_redact_sensitive_values(client, caplog):
     assert "super-secret" not in collected_logs
     assert "my-secret-pass" not in collected_logs
     assert "[REDACTED]" in collected_logs
+
+
+@override_settings(
+    ROOT_URLCONF="rail_django.urls",
+    ENVIRONMENT="development",
+    RAIL_DJANGO_ENABLE_TEST_GRAPHQL_ENDPOINT=True,
+    RAIL_DJANGO_GRAPHQL_SCHEMAS=TEST_GRAPHQL_SCHEMAS,
+)
+def test_login_mutation_accepts_email_and_rejects_shared_email(client):
+    User = get_user_model()
+    User.objects.create_user(
+        username="email_login_user",
+        email="Email.Login@example.com",
+        password="integration_pass_123",
+    )
+
+    def login(identifier):
+        _, payload = graphql_post(
+            client,
+            query=LOGIN_MUTATION,
+            variables={"username": identifier, "password": "integration_pass_123"},
+        )
+        return payload.get("data", {}).get("login") or {}
+
+    assert login("email.login@EXAMPLE.com").get("ok") is True
+    assert login("email_login_user").get("ok") is True
+
+    # A second account on the same address makes the e-mail ambiguous: refuse it.
+    User.objects.create_user(
+        username="email_login_twin",
+        email="email.login@example.com",
+        password="integration_pass_123",
+    )
+    assert login("email.login@example.com").get("ok") is False
+    assert login("email_login_user").get("ok") is True

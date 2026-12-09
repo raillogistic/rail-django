@@ -8,6 +8,7 @@ resolution from schema-specific, Django global, and library default settings.
 from typing import Any, Dict, Optional
 
 from django.conf import settings
+from django.core.signals import setting_changed
 
 # Import comprehensive library defaults from defaults.py
 from .config.defaults import LIBRARY_DEFAULTS
@@ -15,6 +16,14 @@ from .config.defaults import LIBRARY_DEFAULTS
 
 # Runtime storage for schema settings overrides (avoids modifying Django settings)
 _RUNTIME_SCHEMA_SETTINGS: dict[str, Any] = {}
+
+# Resolved values shared by every proxy, keyed by (schema_name, key).
+# get_setting() builds a new proxy per call, so a per-instance cache never hit
+# and each resolver walked the settings dicts again. Cleared by clear_cache(),
+# set(), configure_schema_settings() and Django's setting_changed signal.
+_SETTINGS_CACHE: dict[tuple[Optional[str], str], Any] = {}
+_UNCACHED = object()
+_MISSING = object()
 
 
 class SettingsProxy:
@@ -36,7 +45,7 @@ class SettingsProxy:
             schema_name: Name of the schema for schema-specific settings
         """
         self.schema_name = schema_name
-        self._cache: dict[str, Any] = {}
+        self._cache = _SETTINGS_CACHE
 
     def get(self, key: str, default: Any = None) -> Any:
         """
@@ -49,12 +58,10 @@ class SettingsProxy:
         Returns:
             The setting value from the highest priority source
         """
-        # Create cache key
-        cache_key = f"{self.schema_name}:{key}" if self.schema_name else f"global:{key}"
-
-        # Check cache first
-        if cache_key in self._cache:
-            return self._cache[cache_key]
+        cache_key = (self.schema_name, key)
+        cached = self._cache.get(cache_key, _UNCACHED)
+        if cached is not _UNCACHED:
+            return default if cached is _MISSING else cached
 
         # Try schema-specific settings first
         schema_value = self._get_schema_setting(key)
@@ -74,8 +81,8 @@ class SettingsProxy:
             self._cache[cache_key] = library_value
             return library_value
 
-        # Return provided default if nothing found
-        self._cache[cache_key] = default
+        # Remember the miss, not this caller's default: callers differ on defaults.
+        self._cache[cache_key] = _MISSING
         return default
 
     def _get_schema_setting(self, key: str) -> Any:
@@ -162,10 +169,8 @@ class SettingsProxy:
             key: Setting key to set
             value: Value to set
         """
-        # Clear cache for this key
-        cache_key = f"{self.schema_name}:{key}" if self.schema_name else f"global:{key}"
-        if cache_key in self._cache:
-            del self._cache[cache_key]
+        # A global value also feeds every schema that does not override it.
+        self._cache.clear()
 
         # Set in Django settings (runtime only)
         if not hasattr(settings, "RAIL_DJANGO_GRAPHQL"):
@@ -288,6 +293,7 @@ def configure_schema_settings(
         _RUNTIME_SCHEMA_SETTINGS[schema_name] = {}
 
     _RUNTIME_SCHEMA_SETTINGS[schema_name].update(overrides)
+    _SETTINGS_CACHE.clear()
 
 
 def clear_runtime_settings(schema_name: Optional[str] = None) -> None:
@@ -424,3 +430,13 @@ def get_core_schema_settings(schema_name: Optional[str] = None) -> dict[str, Any
         field.name: getattr(schema_settings, field.name)
         for field in schema_settings.__dataclass_fields__.values()
     }
+
+
+def _clear_settings_cache_on_change(**kwargs: Any) -> None:
+    """Drop resolved values when override_settings() swaps Django settings."""
+    _SETTINGS_CACHE.clear()
+
+
+setting_changed.connect(
+    _clear_settings_cache_on_change, dispatch_uid="rail_django_settings_cache"
+)

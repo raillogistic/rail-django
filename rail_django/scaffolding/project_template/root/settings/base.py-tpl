@@ -727,6 +727,10 @@ RAIL_DJANGO_GRAPHQL_SCHEMAS = {
                 "setup_mfa",
                 "verify_mfa_setup",
                 "disable_mfa",
+                "request_password_reset",
+                "validate_reset_code",
+                "confirm_password_reset"
+
             ],
         },
         "mutation_settings": {

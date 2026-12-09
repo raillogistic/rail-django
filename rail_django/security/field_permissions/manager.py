@@ -343,7 +343,10 @@ class FieldPermissionManager:
         policy_override = self._get_policy_override(context)
         if policy_override:
             return policy_override[0]
+        return self._access_level_without_policy(context)
 
+    def _access_level_without_policy(self, context: FieldContext) -> FieldAccessLevel:
+        """Access level from rules and model permissions, once policies passed."""
         if context.user.is_superuser:
             return FieldAccessLevel.ADMIN
 
@@ -374,12 +377,9 @@ class FieldPermissionManager:
                 f"{app_label}.{mutation_codename}_{model_name_lower}",
             ):
                     return FieldAccessLevel.WRITE
-            if self._safe_has_contextual_permission(
-                context,
-                f"{app_label}.view_{model_name_lower}",
-            ):
-                return FieldAccessLevel.READ
 
+        # No view_<model> check here: both of its outcomes were READ, so it only
+        # ran a full RBAC/ABAC evaluation per field per row for nothing.
         return FieldAccessLevel.READ
 
     def get_field_visibility(self, context: FieldContext) -> tuple[FieldVisibility, Any]:
@@ -391,7 +391,7 @@ class FieldPermissionManager:
         if policy_override:
             return policy_override[1], policy_override[2]
 
-        access_level = self.get_field_access_level(context)
+        access_level = self._access_level_without_policy(context)
         if access_level == FieldAccessLevel.NONE:
             return FieldVisibility.HIDDEN, None
 
