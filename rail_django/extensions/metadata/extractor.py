@@ -744,6 +744,8 @@ class ModelSchemaExtractor(
 
                 # Résolution du modèle lié pour les champs de type ID (relation)
                 related_model_label: Optional[str] = override.get("model") or None
+                label = override.get("label")
+                related_where = override.get("where")
 
                 entries.append(
                     {
@@ -756,6 +758,8 @@ class ModelSchemaExtractor(
                         "description": description,
                         "choices": choices,
                         "related_model": related_model_label,
+                        "label": str(label) if label is not None else None,
+                        "related_where": related_where if isinstance(related_where, dict) else None,
                     }
                 )
 

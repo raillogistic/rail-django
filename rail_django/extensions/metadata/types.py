@@ -165,6 +165,10 @@ class InputFieldSchemaType(graphene.ObjectType):
     description = graphene.String()
     choices = graphene.List(ChoiceType)
     related_model = graphene.String()
+    label = graphene.String(description="Form label declared by the action.")
+    related_where = graphene.JSONString(
+        description='List filter for related_model; "$id" stands for the record the action runs on.'
+    )
 
 
 class MutationSchemaType(graphene.ObjectType):
