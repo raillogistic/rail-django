@@ -402,6 +402,9 @@ class QueryOrderingHelper:
             if distinct_on:
                 queryset = self.qg._apply_distinct_on(queryset, distinct_on, db_specs)
             elif db_specs:
+                # Keep explicitly included IDs (selected values) ahead of any limit.
+                if "_include_priority" in queryset.query.annotations:
+                    db_specs = ["_include_priority", *db_specs]
                 queryset = queryset.order_by(*db_specs)
 
             # Handle property ordering

@@ -1092,6 +1092,33 @@ class TestIncludeFilterMixin(TestCase):
         self.assertIsNotNone(result)
 
 
+    def test_apply_include_filter_stays_within_scope_queryset(self):
+        """Included IDs are unioned only from the caller's access scope."""
+        visible = Category.objects.create(name="Visible include")
+        hidden = Category.objects.create(name="Hidden include")
+        scope = Category.objects.filter(pk=visible.pk)
+        result = self.mixin.apply_include_filter(
+            scope.none(), [visible.pk, hidden.pk], scope_queryset=scope
+        )
+        self.assertEqual(list(result.values_list("pk", flat=True)), [visible.pk])
+
+    def test_included_ids_stay_first_under_explicit_ordering(self):
+        """A later order_by keeps included IDs ahead so a limit cannot drop them."""
+        from rail_django.generators.queries.base import QueryOrderingHelper
+
+        first = Category.objects.create(name="AAA include order")
+        last = Category.objects.create(name="ZZZ include order")
+        queryset = self.mixin.apply_include_filter(Category.objects.all(), [last.pk])
+        generator = MagicMock()
+        generator._normalize_ordering_specs.return_value = ["name"]
+        generator._apply_count_annotations_for_ordering.side_effect = lambda qs, model, specs: (qs, specs)
+        generator._split_order_specs.return_value = (["name"], [])
+        ordered, *_ = QueryOrderingHelper(generator, Category, None, None).apply(queryset, ["name"])
+        pks = list(ordered.values_list("pk", flat=True))
+        self.assertEqual(pks[0], last.pk)
+        self.assertLess(pks.index(last.pk), pks.index(first.pk))
+
+
 class TestHistoricalModelMixin(TestCase):
     """Test the HistoricalModelMixin functionality."""
 

@@ -209,6 +209,8 @@ class BaseFilterApplicatorMixin:
 
         model = model or queryset.model
         tenant_filter = getattr(queryset, "_rail_tenant_filter", None)
+        # Included IDs widen the filters, never the caller's access scope.
+        scope_queryset = queryset
 
         # Get quick fields from GraphQLMeta if not provided
         if quick_filter_fields is None and model:
@@ -356,7 +358,9 @@ class BaseFilterApplicatorMixin:
 
         # Apply include filter last
         if include_ids:
-            queryset = self._get_include_mixin().apply_include_filter(queryset, include_ids)
+            queryset = self._get_include_mixin().apply_include_filter(
+                queryset, include_ids, scope_queryset=scope_queryset
+            )
 
         return queryset
 

@@ -8,7 +8,7 @@ useful for ensuring selected items always appear in results.
 from __future__ import annotations
 
 import logging
-from typing import Any, List, Type
+from typing import Any, List, Optional, Type
 
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models
@@ -30,6 +30,7 @@ class IncludeFilterMixin:
         self,
         queryset: models.QuerySet,
         include_ids: List[Any],
+        scope_queryset: Optional[models.QuerySet] = None,
     ) -> models.QuerySet:
         """
         Apply include filter to union specified IDs into results.
@@ -37,6 +38,8 @@ class IncludeFilterMixin:
         Args:
             queryset: The current filtered queryset
             include_ids: List of IDs to include
+            scope_queryset: Queryset before user filters (access scope). Included
+                IDs are only taken from it, so they never bypass visibility rules.
 
         Returns:
             Combined queryset with included IDs
@@ -56,10 +59,10 @@ class IncludeFilterMixin:
                 except (ValueError, TypeError):
                     sanitized_ids.append(v)
 
-            model_cls = queryset.model
+            base_qs = scope_queryset if scope_queryset is not None else queryset
 
             # Build combined queryset
-            combined_qs = model_cls.objects.filter(
+            combined_qs = base_qs.filter(
                 Q(pk__in=sanitized_ids) | Q(pk__in=queryset.values("pk"))
             ).distinct()
 
