@@ -345,6 +345,7 @@ class TestQueryOrderingHelper:
         mock_queryset = Mock()
         mock_queryset.order_by = Mock(return_value=mock_queryset)
         mock_queryset.count = Mock(return_value=100)
+        mock_queryset.query.annotations = {}
 
         helper.qg._apply_count_annotations_for_ordering.return_value = (
             mock_queryset, ["-created_at"]
