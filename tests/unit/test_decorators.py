@@ -354,6 +354,31 @@ class TestCustomFilterDecorator(TestCase):
         self.assertIsInstance(custom_filters["name_prefix"], CharFilter)
         self.assertTrue(callable(meta.get_custom_filter("name_prefix")))
 
+    def test_listed_custom_filter_is_not_reported_as_missing_field(self):
+        class ListedFilterModel(models.Model):
+            name = models.CharField(max_length=255)
+
+            class Meta:
+                app_label = "test_decorators"
+
+            class GraphQLMeta(RailGraphQLMeta):
+                filtering = RailGraphQLMeta.Filtering(
+                    fields={
+                        "name_prefix": RailGraphQLMeta.FilterField(lookups=["exact"]),
+                        "missing": RailGraphQLMeta.FilterField(lookups=["exact"]),
+                    }
+                )
+
+            @custom_filter(name="name_prefix", filter_type=CharFilter)
+            def starts_with(queryset, value):
+                return queryset.filter(name__istartswith=value)
+
+        with self.assertLogs("rail_django.core.meta.graphql_meta", "WARNING") as logs:
+            get_model_graphql_meta(ListedFilterModel)
+
+        self.assertEqual(len(logs.output), 1)
+        self.assertIn("'missing'", logs.output[0])
+
 
 class TestCustomFieldDecorator(TestCase):
     """Tests for the @field decorator."""

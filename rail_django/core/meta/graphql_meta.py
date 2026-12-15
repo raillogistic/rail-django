@@ -339,7 +339,9 @@ class GraphQLMeta(GraphQLMetaAPIMixin):
             self._validate_field_path(field_path)
 
         for field_name in self.filtering.fields.keys():
-            self._validate_field_path(field_name)
+            # Custom @filter names are not model fields.
+            if field_name not in self.filtering.custom:
+                self._validate_field_path(field_name)
 
     def _validate_field_path(self, field_path: str) -> None:
         """Validate that a field path exists on the model."""
