@@ -6,6 +6,7 @@ functionality including role management, permission evaluation, and caching.
 """
 
 import logging
+import uuid
 from typing import TYPE_CHECKING, Callable, Optional, Union
 
 from django.apps import apps as django_apps
@@ -24,6 +25,8 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 _USER_ROLES_CACHE_ATTR = "_rail_rbac_user_roles_cache"
+# Same name as ``field_permissions.manager.VISIBILITY_CACHE_ATTR`` (import cycle).
+_FIELD_VISIBILITY_CACHE_ATTR = "_rail_field_visibility_cache"
 _USER_EFFECTIVE_PERMISSIONS_CACHE_ATTR = "_rail_rbac_effective_permissions_cache"
 
 
@@ -140,7 +143,7 @@ class RoleManager(PermissionEvaluationMixin):
     # --- Role Registration ---
 
     def _ensure_group_for_role(self, role_name: str, force: bool = False) -> None:
-        """Ensure a Django Group exists for a role name and mirrors Django perms."""
+        """Ensure a Django Group exists for a role name and has its Django perms."""
         if not role_name:
             return
         if not django_apps.ready:
@@ -188,7 +191,7 @@ class RoleManager(PermissionEvaluationMixin):
         return django_permissions
 
     def _sync_group_permissions_for_role(self, role_name: str) -> None:
-        """Synchronize Django auth permissions for a role-backed Django group."""
+        """Grant a role's Django permissions to its group."""
         role_def = self.get_role_definition(role_name)
         if not role_def or not django_apps.ready:
             return
@@ -221,7 +224,8 @@ class RoleManager(PermissionEvaluationMixin):
                 ", ".join(missing_permissions),
             )
 
-        group.permissions.set(permission_ids)
+        # Only add: permissions granted by an administrator must survive a deploy.
+        group.permissions.add(*permission_ids)
         self._synced_group_permissions[role_name] = permission_keys
 
     def sync_roles_to_groups(self) -> None:
@@ -411,36 +415,37 @@ class RoleManager(PermissionEvaluationMixin):
 
     # --- Permission Caching ---
 
-    def _get_cache_version(self, user_id: Optional[int]) -> int:
+    def _get_cache_version(self, user_id: Optional[int]) -> str:
         """Get the current cache version for a user."""
         if not user_id:
-            return 0
+            return ""
         cache_key = f"{self._permission_cache_version_prefix}:{user_id}"
         version = cache.get(cache_key)
         if version is None:
-            cache.set(cache_key, 1)
-            return 1
-        try:
-            return int(version)
-        except (TypeError, ValueError):
-            return 1
+            version = self._new_cache_version(cache_key)
+        return version
+
+    @staticmethod
+    def _new_cache_version(cache_key: str) -> str:
+        """
+        Store a version never used before. A counter restarting at 1 after the key
+        expired or was evicted would bring revoked decisions back.
+        """
+        version = uuid.uuid4().hex
+        cache.set(cache_key, version, timeout=None)
+        return version
 
     def bump_user_cache_version(self, user_id: Optional[int]) -> None:
-        """Increment the cache version for a user, invalidating cached permissions."""
-        if not user_id:
-            return
-        cache_key = f"{self._permission_cache_version_prefix}:{user_id}"
-        try:
-            cache.incr(cache_key)
-        except Exception:
-            current = cache.get(cache_key) or 0
-            cache.set(cache_key, int(current) + 1)
+        """Change the cache version for a user, invalidating cached permissions."""
+        if user_id:
+            self._new_cache_version(f"{self._permission_cache_version_prefix}:{user_id}")
 
     def invalidate_user_cache(self, user: "AbstractUser") -> None:
         """Invalidate all cached permissions for a user."""
         user_id = getattr(user, "id", None)
         for attr_name in (
             _USER_ROLES_CACHE_ATTR,
+            _FIELD_VISIBILITY_CACHE_ATTR,
             _USER_EFFECTIVE_PERMISSIONS_CACHE_ATTR,
             "_perm_cache",
             "_user_perm_cache",

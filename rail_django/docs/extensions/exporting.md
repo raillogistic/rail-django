@@ -118,7 +118,7 @@ RAIL_DJANGO_EXPORT = {
         "store.Product": ["id", "name", "price"]
     },
     "require_model_permissions": True,
-    "require_field_permissions": False,
+    "require_field_permissions": True,
     "required_permissions": [],
     "sanitize_formulas": True,
     "rate_limit": {

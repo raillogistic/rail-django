@@ -100,7 +100,11 @@ class NestedCreateMixin:
             self._handle_create_foreign_keys(
                 model, nested_fields, regular_fields, info
             )
-            regular_fields = apply_restricted_field_defaults(regular_fields, model)
+            user = getattr(getattr(info, "context", None), "user", None)
+            if user is not None:
+                regular_fields = apply_restricted_field_defaults(
+                    regular_fields, model, user=user
+                )
 
             # Create the main instance
             instance = model(**regular_fields)

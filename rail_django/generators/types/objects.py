@@ -10,9 +10,12 @@ from django.db import models
 from django.db.models import Avg, Count, Max, Min, Sum
 from graphene_django import DjangoObjectType
 
+from ...core.meta import get_model_graphql_meta
+from ...security.field_permissions import is_path_readable
 from ...utils.history import serialize_history_changes
 from .inheritance import inheritance_handler
 from ..introspector import ModelIntrospector
+from ..related_access import load_related, related_scope
 from .relation_counts import get_cached_relation_count
 
 logger = logging.getLogger(__name__)
@@ -70,6 +73,14 @@ def _is_numeric_model_field(field: models.Field) -> bool:
     return isinstance(field, (models.IntegerField, models.FloatField, models.DecimalField))
 
 
+def _readable_fields(
+    info, model: type[models.Model], field_names: list[str]
+) -> list[str]:
+    """Drop the fields whose value the user cannot read from aggregate stats."""
+    user = getattr(info.context, "user", None)
+    return [name for name in field_names if is_path_readable(user, model, name)]
+
+
 def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectType]:
     """
     Generates a GraphQL object type for a Django model.
@@ -82,7 +93,8 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
     fields = introspector.get_model_fields()
     relationships = introspector.get_model_relationships()
     maskable_fields = self._get_maskable_fields(model)
-    apply_tenant_scope = self._apply_tenant_scope
+    scope_related = related_scope(self._apply_tenant_scope, self.schema_name, self)
+    schema_name = self.schema_name
 
     # Get excluded fields for this model
     exclude_fields = self._get_excluded_fields(model)
@@ -314,11 +326,14 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                         and hasattr(self, "_prefetched_objects_cache")
                         and field_name in self._prefetched_objects_cache
                     ):
-                        return apply_tenant_scope(
-                            self._prefetched_objects_cache[field_name],
-                            info,
+                        return load_related(
+                            scope_related(
+                                self._prefetched_objects_cache[field_name],
+                                info,
+                                related_model,
+                            ),
                             related_model,
-                            operation="read",
+                            schema_name,
                         )
 
                     related_obj = getattr(self, field_name)
@@ -327,7 +342,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                         return related_obj
                     # For ForeignKey and ManyToMany, return queryset with optional filtering
                     queryset = related_obj.all()
-                    queryset = apply_tenant_scope(
+                    queryset = scope_related(
                         queryset, info, related_model, operation="read"
                     )
 
@@ -342,7 +357,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                         filter_set = filter_set_class(filters, queryset=queryset)
                         queryset = filter_set.qs
 
-                    return queryset
+                    return load_related(queryset, related_model, schema_name)
 
                 return resolver
 
@@ -354,7 +369,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                         return cached
                     related_obj = getattr(self, field_name)
                     queryset = related_obj.all()
-                    queryset = apply_tenant_scope(
+                    queryset = scope_related(
                         queryset, info, related_model, operation="read"
                     )
                     return queryset.count()
@@ -430,7 +445,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
             relation,
             query_optimizer,
             get_relation_dataloader,
-            apply_tenant_scope,
+            scope_related,
         ):
             def resolver(self, info, filters=None):
                 # Optimization: Use prefetch cache if available and no filters (for lists)
@@ -440,11 +455,14 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                     and hasattr(self, "_prefetched_objects_cache")
                     and accessor_name in self._prefetched_objects_cache
                 ):
-                    return apply_tenant_scope(
-                        self._prefetched_objects_cache[accessor_name],
-                        info,
+                    return load_related(
+                        scope_related(
+                            self._prefetched_objects_cache[accessor_name],
+                            info,
+                            related_model,
+                        ),
                         related_model,
-                        operation="read",
+                        schema_name,
                     )
 
                 # For OneToOne reverse relationships, handle DoesNotExist exceptions
@@ -457,11 +475,15 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                 # For other relationships, return queryset with optional filtering
                 related_obj = getattr(self, accessor_name)
                 queryset = related_obj.all()
-                queryset = apply_tenant_scope(
+                queryset = scope_related(
                     queryset, info, related_model, operation="read"
                 )
 
-                if relation is not None and query_optimizer.settings.enable_dataloader:
+                if (
+                    relation is not None
+                    and query_optimizer.settings.enable_dataloader
+                    and not get_model_graphql_meta(related_model).has_custom_resolver("list")
+                ):
                     loader = get_relation_dataloader(
                         info.context,
                         related_model,
@@ -485,7 +507,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                     filter_set = filter_set_class(filters, queryset=queryset)
                     queryset = filter_set.qs
 
-                return queryset
+                return load_related(queryset, related_model, schema_name)
 
             return resolver
 
@@ -502,7 +524,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                 # For ManyToOne reverse relations, count the related objects
                 related_obj = getattr(self, accessor_name)
                 queryset = related_obj.all()
-                queryset = apply_tenant_scope(
+                queryset = scope_related(
                     queryset, info, related_model, operation="read"
                 )
                 return queryset.count()
@@ -516,7 +538,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
             relation,
             query_optimizer,
             get_relation_dataloader,
-            apply_tenant_scope,
+            scope_related,
         )
 
         # Add count resolver only for non-OneToOne relationships
@@ -592,12 +614,12 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                 accessor_name,
                 related_model,
                 numeric_field_names,
-                apply_tenant_scope,
+                scope_related,
             ):
                 def stats_resolver(self, info, filters=None):
                     related_obj = getattr(self, accessor_name)
                     queryset = related_obj.all()
-                    queryset = apply_tenant_scope(
+                    queryset = scope_related(
                         queryset, info, related_model, operation="read"
                     )
 
@@ -612,7 +634,8 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                         queryset = filter_set.qs
 
                     annotations = {"total_count": Count("pk")}
-                    for numeric_field_name in numeric_field_names:
+                    readable = _readable_fields(info, related_model, numeric_field_names)
+                    for numeric_field_name in readable:
                         annotations[f"{numeric_field_name}_sum"] = Sum(numeric_field_name)
                         annotations[f"{numeric_field_name}_avg"] = Avg(numeric_field_name)
                         annotations[f"{numeric_field_name}_min"] = Min(numeric_field_name)
@@ -627,7 +650,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                     aggregate_values = queryset.aggregate(**annotations)
                     aggregate_values["total_count"] = aggregate_values.get("total_count") or 0
 
-                    for numeric_field_name in numeric_field_names:
+                    for numeric_field_name in readable:
                         sum_key = f"{numeric_field_name}_sum"
                         count_key = f"{numeric_field_name}_count"
                         distinct_count_key = f"{numeric_field_name}_distinct_count"
@@ -645,7 +668,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                 accessor_name,
                 related_model,
                 numeric_field_names,
-                apply_tenant_scope,
+                scope_related,
             )
 
     # ---------- GenericRelation fields ---------------------------------
@@ -685,7 +708,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
             field_name,
             related_model,
             gr_field,
-            apply_tenant_scope,
+            scope_related,
         ):
             """Build resolver for a GenericRelation field.
 
@@ -701,17 +724,20 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                     and hasattr(self, "_prefetched_objects_cache")
                     and field_name in self._prefetched_objects_cache
                 ):
-                    return apply_tenant_scope(
-                        self._prefetched_objects_cache[field_name],
-                        info,
+                    return load_related(
+                        scope_related(
+                            self._prefetched_objects_cache[field_name],
+                            info,
+                            related_model,
+                        ),
                         related_model,
-                        operation="read",
+                        schema_name,
                     )
 
                 # GenericRelatedObjectManager handles content_type scoping
                 related_manager = getattr(self, field_name)
                 queryset = related_manager.all()
-                queryset = apply_tenant_scope(
+                queryset = scope_related(
                     queryset, info, related_model, operation="read"
                 )
 
@@ -725,10 +751,10 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                     filter_set = filter_set_class(filters, queryset=queryset)
                     queryset = filter_set.qs
 
-                return queryset
+                return load_related(queryset, related_model, schema_name)
             return resolver
 
-        def make_gr_count_resolver(field_name, related_model, apply_tenant_scope):
+        def make_gr_count_resolver(field_name, related_model, scope_related):
             """Build count resolver for a GenericRelation field."""
             def count_resolver(self, info):
                 cached = get_cached_relation_count(self, field_name)
@@ -739,7 +765,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                     hasattr(self, "_prefetched_objects_cache")
                     and field_name in self._prefetched_objects_cache
                 ):
-                    queryset = apply_tenant_scope(
+                    queryset = scope_related(
                         self._prefetched_objects_cache[field_name],
                         info,
                         related_model,
@@ -749,7 +775,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
 
                 related_manager = getattr(self, field_name)
                 queryset = related_manager.all()
-                queryset = apply_tenant_scope(
+                queryset = scope_related(
                     queryset, info, related_model, operation="read"
                 )
                 return queryset.count()
@@ -759,10 +785,10 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
             field_name,
             related_model,
             gr_field,
-            apply_tenant_scope,
+            scope_related,
         )
         type_attrs[f"resolve_{count_field_name}"] = make_gr_count_resolver(
-            field_name, related_model, apply_tenant_scope
+            field_name, related_model, scope_related
         )
 
         # Stats aggregation type (same pattern as regular reverse relations)
@@ -832,13 +858,13 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
             field_name,
             related_model,
             numeric_field_names,
-            apply_tenant_scope,
+            scope_related,
         ):
             """Build stats resolver for a GenericRelation field."""
             def stats_resolver(self, info, filters=None):
                 related_manager = getattr(self, field_name)
                 queryset = related_manager.all()
-                queryset = apply_tenant_scope(
+                queryset = scope_related(
                     queryset, info, related_model, operation="read"
                 )
 
@@ -853,7 +879,8 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                     queryset = filter_set.qs
 
                 annotations = {"total_count": Count("pk")}
-                for nf_name in numeric_field_names:
+                readable = _readable_fields(info, related_model, numeric_field_names)
+                for nf_name in readable:
                     annotations[f"{nf_name}_sum"] = Sum(nf_name)
                     annotations[f"{nf_name}_avg"] = Avg(nf_name)
                     annotations[f"{nf_name}_min"] = Min(nf_name)
@@ -866,7 +893,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                 aggregate_values = queryset.aggregate(**annotations)
                 aggregate_values["total_count"] = aggregate_values.get("total_count") or 0
 
-                for nf_name in numeric_field_names:
+                for nf_name in readable:
                     for suffix in ("_sum", "_count", "_distinct_count"):
                         key = f"{nf_name}{suffix}"
                         aggregate_values[key] = aggregate_values.get(key) or 0
@@ -878,7 +905,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
             field_name,
             related_model,
             numeric_field_names,
-            apply_tenant_scope,
+            scope_related,
         )
 
     # Add @property methods as GraphQL fields

@@ -356,7 +356,7 @@ class TestQueryOrderingHelper:
             mock_queryset, ["-created_at"], None
         )
 
-        mock_queryset.order_by.assert_called_with("-created_at")
+        mock_queryset.order_by.assert_called_with("-created_at", "-pk")
         assert items is None
         assert has_prop is False
 
@@ -369,6 +369,7 @@ class TestQueryOrderingHelper:
         mock_queryset.defer = Mock(return_value=mock_queryset)
         mock_queryset.__iter__ = Mock(return_value=iter([Mock(), Mock()]))
         mock_queryset.__getitem__ = Mock(return_value=mock_queryset)
+        mock_queryset.query.annotations = {}
 
         helper.qg._apply_count_annotations_for_ordering.return_value = (
             mock_queryset, ["-custom_property"]
@@ -391,6 +392,7 @@ class TestQueryOrderingHelper:
         mock_queryset.defer = Mock(return_value=mock_queryset)
         mock_queryset.__iter__ = Mock(return_value=iter([Mock(), Mock()]))
         mock_queryset.__getitem__ = Mock(return_value=mock_queryset)
+        mock_queryset.query.annotations = {}
 
         helper.qg._apply_count_annotations_for_ordering.return_value = (
             mock_queryset, ["-custom_property"]

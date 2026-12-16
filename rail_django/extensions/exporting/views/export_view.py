@@ -243,6 +243,7 @@ class ExportView(View):
                     filename=filename, file_extension=file_extension,
                     group_by=group_by,
                     export_settings=export_settings,
+                    presets=presets, distinct_on=distinct_on,
                 )
                 log_export_event(request, success=True, details=audit_details)
                 return job_response

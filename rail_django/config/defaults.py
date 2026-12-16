@@ -53,6 +53,7 @@ LIBRARY_DEFAULTS: dict[str, Any] = {
         "default_page_size": 20,
         "max_page_size": 100,
         "max_property_ordering_results": 2000,
+        "max_nested_list_results": 2000,
         "property_ordering_warn_on_cap": True,
         "enable_estimated_counts": True,
         "estimated_count_min_rows": 50000,

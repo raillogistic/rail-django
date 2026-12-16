@@ -8,7 +8,7 @@ from typing import Any, Optional
 
 from ..base import OperationFilteredStep
 from ..context import MutationContext
-from ..utils import decode_global_id
+from ..utils import decode_global_id, lock_row
 
 
 class InstanceLookupStep(OperationFilteredStep):
@@ -66,6 +66,7 @@ class InstanceLookupStep(OperationFilteredStep):
             )
 
         # Try to get instance by primary key
+        lock_row(ctx.model, ctx.instance_id)
         try:
             ctx.instance = queryset.get(pk=ctx.instance_id)
             return ctx
@@ -75,6 +76,7 @@ class InstanceLookupStep(OperationFilteredStep):
         # Try decoding as GraphQL global ID
         _, decoded_id = decode_global_id(ctx.instance_id)
         if decoded_id != ctx.instance_id:
+            lock_row(ctx.model, decoded_id)
             try:
                 ctx.instance = queryset.get(pk=decoded_id)
                 return ctx

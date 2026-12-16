@@ -470,7 +470,7 @@ class TestReverseRelationCountFields(TestCase):
         product_type = self.type_generator.generate_object_type(Product)
         resolver = getattr(product_type, "resolve_order_items_stats")
         info = Mock()
-        info.context = Mock()
+        info.context = Mock(user=User(is_superuser=True))
 
         stats = resolver(product, info)
 
@@ -529,7 +529,9 @@ def test_reverse_relation_resolver_filter_import_path():
     category_type = generator.generate_object_type(Category)
     resolver = getattr(category_type, "resolve_posts")
 
-    info = SimpleNamespace(context=SimpleNamespace())
+    info = SimpleNamespace(
+        context=SimpleNamespace(user=User(is_superuser=True))
+    )
 
     result = resolver(category, info, filters={"title": "import-check"})
     assert len(list(result)) == 1

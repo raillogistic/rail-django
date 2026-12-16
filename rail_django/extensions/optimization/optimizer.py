@@ -63,7 +63,7 @@ class QueryOptimizer:
                 )
             if prefetch_fields:
                 prefetch_objects = self._build_prefetch_objects(
-                    model, prefetch_fields
+                    model, prefetch_fields, info
                 )
                 queryset = queryset.prefetch_related(*prefetch_objects)
                 logger.debug(
@@ -103,7 +103,45 @@ class QueryOptimizer:
             paths.extend(analysis.prefetch_related_fields)
         paths, _ = self._filter_valid_prefetch_fields(model, paths)
         if paths:
-            prefetch_related_objects(instances, *paths)
+            scoped = self._scoped_prefetches(model, paths, info)
+            done = {prefetch.prefetch_through for prefetch in scoped}
+            prefetch_related_objects(
+                instances, *scoped, *(path for path in paths if path not in done)
+            )
+
+    def _scoped_prefetches(
+        self, model: type[models.Model], paths: list[str], info
+    ) -> list[Prefetch]:
+        """Prefetch each restricted to-many relation through its own ``list`` resolver."""
+        from ...generators.related_access import scoped_prefetch_queryset
+
+        prefetches: dict[str, Optional[Prefetch]] = {}
+        for path in paths:
+            current_model = model
+            prefix: list[str] = []
+            for segment in path.split("__"):
+                prefix.append(segment)
+                lookup = "__".join(prefix)
+                related_model = self._resolve_related_model(current_model, segment)
+                if related_model is None:
+                    break
+                if lookup not in prefetches:
+                    queryset = None
+                    if self._is_to_many(current_model, segment):
+                        queryset = scoped_prefetch_queryset(info, related_model)
+                    prefetches[lookup] = (
+                        None if queryset is None else Prefetch(lookup, queryset)
+                    )
+                current_model = related_model
+        return [prefetch for prefetch in prefetches.values() if prefetch is not None]
+
+    @staticmethod
+    def _is_to_many(model: type[models.Model], segment: str) -> bool:
+        for field in model._meta.get_fields():
+            accessor = getattr(field, "get_accessor_name", None)
+            if segment in (field.name, accessor() if accessor else None):
+                return bool(field.many_to_many or field.one_to_many)
+        return False
 
     def _filter_valid_prefetch_fields(
         self, model: type[models.Model], fields: list[str]
@@ -161,7 +199,7 @@ class QueryOptimizer:
         return None
 
     def _build_prefetch_objects(
-        self, model: type[models.Model], fields: list[str]
+        self, model: type[models.Model], fields: list[str], info=None
     ) -> list[Union[str, Prefetch]]:
         """Build Prefetch objects for complex prefetch_related optimization.
 
@@ -175,9 +213,14 @@ class QueryOptimizer:
         otherwise produce an opaque ``column does not exist`` error at
         query time.
         """
-        prefetch_objects = []
+        prefetch_objects = [] if info is None else self._scoped_prefetches(
+            model, fields, info
+        )
+        scoped = {prefetch.prefetch_through for prefetch in prefetch_objects}
 
         for field_name in fields:
+            if field_name in scoped:
+                continue
             if "__" in field_name:
                 prefetch_objects.append(field_name)
                 continue

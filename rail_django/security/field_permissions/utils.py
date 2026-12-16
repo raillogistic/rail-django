@@ -5,6 +5,7 @@ This module provides helper functions for masking sensitive fields
 and other field permission-related utilities.
 """
 
+import json
 from typing import (
     TYPE_CHECKING,
     Any,
@@ -17,8 +18,10 @@ from typing import (
 from datetime import date, datetime, time
 from decimal import Decimal
 
+from django.contrib.auth.models import AnonymousUser
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models
+from graphql import GraphQLError
 
 from .types import (
     FieldContext,
@@ -528,3 +531,138 @@ def create_field_context(
         request_context=request_context,
         model_class=model_class,
     )
+
+
+_TO_MANY_FILTER_SUFFIXES = ("_rel", "_some", "_every", "_none")
+_VALUE_FILTER_SUFFIXES = ("_cond_agg", "_agg", "_count", "_trunc", "_extract")
+
+
+def _resolve_relation_or_field(
+    model_class: Type[models.Model], name: str
+) -> Optional[Any]:
+    field = _resolve_model_field(model_class, name)
+    if field is not None:
+        return field
+    for relation in model_class._meta.related_objects:
+        if relation.get_accessor_name() == name:
+            return relation
+    return None
+
+
+def is_path_readable(
+    user: Optional["AbstractUser"], model_class: Type[models.Model], path: str
+) -> bool:
+    """
+    Check that every field of a ``a__b__c`` path is fully visible to a user.
+
+    Filtering, sorting or grouping on a hidden or masked field reveals its value,
+    so those inputs need the same check as the output.
+    """
+    from rail_django.config_proxy import get_setting
+
+    from .manager import field_permission_manager
+
+    if not get_setting("security_settings.enable_field_permissions", True):
+        return True
+    if user is None:
+        user = AnonymousUser()
+
+    current_model = model_class
+    for part in path.lstrip("-").replace(".", "__").split("__"):
+        visibility, _ = field_permission_manager.get_field_visibility(
+            FieldContext(
+                user=user,
+                field_name=part,
+                operation_type="read",
+                model_class=current_model,
+            )
+        )
+        # Masks do not apply to superusers; hidden fields stay hidden for everyone.
+        if visibility == FieldVisibility.HIDDEN or (
+            visibility != FieldVisibility.VISIBLE
+            and not getattr(user, "is_superuser", False)
+        ):
+            return False
+        field = _resolve_relation_or_field(current_model, part)
+        related_model = getattr(field, "related_model", None)
+        if related_model is None:
+            # What follows is a lookup or a transform, not another field.
+            return True
+        current_model = related_model
+    return True
+
+
+def check_paths_readable(
+    user: Optional["AbstractUser"], model_class: Type[models.Model], paths: Any
+) -> None:
+    """Raise when a filter, sort or group path uses a field the user cannot read."""
+    for path in paths or []:
+        if isinstance(path, str) and path:
+            name = path.lstrip("-")
+            if name.endswith("_count") and _resolve_model_field(model_class, name) is None:
+                name = name[: -len("_count")].rstrip("_")
+            if not is_path_readable(user, model_class, name):
+                raise GraphQLError(f"Field not available: {path.lstrip('-')}")
+
+
+def check_where_readable(
+    user: Optional["AbstractUser"], model_class: Type[models.Model], where: Any
+) -> None:
+    """Raise when a ``where`` input filters on a field the user cannot read."""
+    if isinstance(where, str):
+        try:
+            where = json.loads(where)
+        except ValueError:
+            return  # The filter applicator rejects malformed JSON itself.
+    if isinstance(where, (list, tuple)):
+        for item in where:
+            check_where_readable(user, model_class, item)
+        return
+    if not isinstance(where, dict):
+        return
+
+    def related_model(name: Any) -> Type[models.Model]:
+        relation = _resolve_relation_or_field(model_class, str(name or ""))
+        return getattr(relation, "related_model", None) or model_class
+
+    for key, value in where.items():
+        if value is None or key in ("quick", "include", "instance_in", "history_type_in"):
+            continue
+        if key in ("AND", "OR", "NOT"):
+            check_where_readable(user, model_class, value)
+        elif key == "search":
+            fields = value.get("fields") if isinstance(value, dict) else None
+            check_paths_readable(
+                user, model_class, [fields] if isinstance(fields, str) else fields
+            )
+        elif key == "_compare":
+            check_paths_readable(
+                user, model_class, [value.get("left"), value.get("right")]
+            )
+        elif key == "_window":
+            check_paths_readable(user, model_class, value.get("partition_by"))
+            check_paths_readable(user, model_class, value.get("order_by"))
+        elif key in ("_subquery", "_exists"):
+            relation = value.get("relation")
+            check_paths_readable(user, model_class, [relation])
+            target = related_model(relation)
+            check_paths_readable(user, target, [value.get("field")])
+            check_paths_readable(user, target, value.get("order_by"))
+            check_where_readable(user, target, value.get("filter"))
+        elif _resolve_relation_or_field(model_class, key) is not None or hasattr(
+            model_class, key
+        ):
+            check_paths_readable(user, model_class, [key])
+        else:
+            name = key
+            for suffix in _TO_MANY_FILTER_SUFFIXES + _VALUE_FILTER_SUFFIXES:
+                if key.endswith(suffix):
+                    name = key[: -len(suffix)]
+                    break
+            check_paths_readable(user, model_class, [name])
+            if key.endswith(_TO_MANY_FILTER_SUFFIXES):
+                check_where_readable(user, related_model(name), value)
+            elif key.endswith("_agg") and isinstance(value, dict):
+                target = related_model(name)
+                check_paths_readable(user, target, [value.get("field")])
+                check_where_readable(user, target, value.get("filter"))

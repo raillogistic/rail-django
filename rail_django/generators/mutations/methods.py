@@ -17,7 +17,7 @@ from ...core.mutation_permissions import (
     get_mutation_access_config,
 )
 from ..introspector import MethodInfo
-from ..pipeline.utils import decode_global_id
+from ..pipeline.utils import decode_global_id, lock_row
 from .errors import (
     MutationError,
     build_graphql_auto_errors,
@@ -99,6 +99,7 @@ def _resolve_instance_from_id(
     model: type[models.Model],
     raw_id: Any,
 ):
+    lock_row(model, raw_id)
     try:
         return queryset.get(pk=raw_id)
     except (ValueError, model.DoesNotExist):
@@ -106,6 +107,7 @@ def _resolve_instance_from_id(
 
     _, decoded_id = decode_global_id(str(raw_id))
     if decoded_id != str(raw_id):
+        lock_row(model, decoded_id)
         return queryset.get(pk=decoded_id)
 
     raise model.DoesNotExist

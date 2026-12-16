@@ -67,11 +67,14 @@ from .decorators import (
 # Utility functions
 from .utils import (
     apply_field_masks,
+    check_paths_readable,
+    check_where_readable,
     create_field_context,
     filter_visible_fields,
     get_readable_fields,
     get_writable_fields,
     is_field_sensitive,
+    is_path_readable,
     mask_sensitive_fields,
     redact_value,
     validate_field_access,

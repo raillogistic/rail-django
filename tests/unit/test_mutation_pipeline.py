@@ -15,7 +15,7 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, Mock, patch
 
 import pytest
-from django.contrib.auth.models import User
+from django.contrib.auth.models import AnonymousUser, User
 from django.core.exceptions import ValidationError
 from django.db import models
 from django.test import TestCase
@@ -825,6 +825,7 @@ class TestPipelineSteps:
 
         step = ReadOnlyFieldFilterStep()
         mock_info = Mock()
+        mock_info.context.user = AnonymousUser()  # may not write "price"
 
         create_ctx = MutationContext(
             info=mock_info,

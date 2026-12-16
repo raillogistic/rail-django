@@ -37,6 +37,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
+# Cleared with the other per-user caches by ``RoleManager.invalidate_user_cache``.
+VISIBILITY_CACHE_ATTR = "_rail_field_visibility_cache"
+
 
 class FieldPermissionManager:
     """Manager for field-level permissions with wildcard and policy engine support."""
@@ -46,6 +49,9 @@ class FieldPermissionManager:
         self._field_rules: dict[str, list[FieldPermissionRule]] = {}
         self._pattern_rules: dict[str, list[FieldPermissionRule]] = {}
         self._global_rules: list[FieldPermissionRule] = []
+        self._rules_version = 0
+        # (rules version, {(model, field): a rule depends on the row})
+        self._conditional_fields: tuple[int, dict] = (-1, {})
         self._graphql_configs: set[str] = set()
         self._rule_signatures: set[tuple] = set()
         self._model_classifications: dict[str, set[str]] = {}
@@ -126,6 +132,7 @@ class FieldPermissionManager:
             logger.debug("Field permission rule already registered for %s", key)
             return
         self._rule_signatures.add(signature)
+        self._rules_version += 1
 
         if key not in self._field_rules:
             self._field_rules[key] = []
@@ -170,6 +177,7 @@ class FieldPermissionManager:
     def register_global_rule(self, rule: FieldPermissionRule) -> None:
         """Register a global rule applicable to all models."""
         self._global_rules.append(rule)
+        self._rules_version += 1
         logger.info(f"Global rule registered for {rule.field_name}")
 
     def register_graphql_field_config(
@@ -387,6 +395,55 @@ class FieldPermissionManager:
         if context.user is None:
             return FieldVisibility.HIDDEN, None
 
+        cache = self._visibility_cache(context)
+        if cache is None:
+            return self._resolve_field_visibility(context)
+        model_class = context.instance.__class__ if context.instance is not None else context.model_class
+        key = (model_class, context.field_name)
+        if key not in cache:
+            cache[key] = self._resolve_field_visibility(context)
+        return cache[key]
+
+    def _visibility_cache(self, context: FieldContext) -> Optional[dict]:
+        """
+        Per-request cache kept on the user object, or None when a decision may
+        change from row to row (policies and conditional rules).
+        """
+        if self._policy_engine_enabled and policy_manager.list_policies():
+            return None
+        if self._has_conditional_rule(context):
+            return None
+        state = (id(self), self._rules_version)
+        cached = getattr(context.user, VISIBILITY_CACHE_ATTR, None)
+        if not isinstance(cached, tuple) or cached[0] != state:
+            cached = (state, {})
+            try:
+                setattr(context.user, VISIBILITY_CACHE_ATTR, cached)
+            except AttributeError:
+                return None
+        return cached[1]
+
+    def _has_conditional_rule(self, context: FieldContext) -> bool:
+        if self._conditional_fields[0] != self._rules_version:
+            self._conditional_fields = (self._rules_version, {})
+        known = self._conditional_fields[1]
+        model_class = (
+            context.instance.__class__
+            if context.instance is not None
+            else context.model_class
+        )
+        key = (model_class, context.field_name)
+        if key not in known:
+            known[key] = any(
+                rule.condition
+                for rule in [*self._iter_field_rules(context), *self._global_rules]
+                if self._match_pattern(context.field_name, rule.field_name)
+            )
+        return known[key]
+
+    def _resolve_field_visibility(
+        self, context: FieldContext
+    ) -> tuple[FieldVisibility, Any]:
         policy_override = self._get_policy_override(context)
         if policy_override:
             return policy_override[1], policy_override[2]

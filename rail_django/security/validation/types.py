@@ -56,9 +56,9 @@ DEFAULT_ALLOWED_HTML_ATTRIBUTES = {
     "img": ["src", "alt", "width", "height"],
 }
 
+# Django parameterizes every query, so this only flags unmistakable payloads:
+# single SQL keywords or "--" are ordinary text ("Union Transport").
 SQL_INJECTION_PATTERNS = [
-    r"\b(select|insert|update|delete|drop|alter|create|exec|union)\b",
-    r"(--|/\*|\*/)",
     r"\bor\s+1=1\b",
     r"\bunion\s+select\b",
 ]
@@ -66,7 +66,7 @@ SQL_INJECTION_PATTERNS = [
 XSS_PATTERNS = [
     r"<script\b",
     r"javascript:",
-    r"on\w+\s*=",
+    r"\bon\w{3,}\s*=",
     r"<iframe\b",
     r"<object\b",
     r"<embed\b",

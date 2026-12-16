@@ -460,18 +460,24 @@ class NestedOperationHandlerBase:
 
     # --- Unified Operation Handlers ---
 
+    def _related_model(
+        self, model: type[models.Model], field_name: str
+    ) -> type[models.Model]:
+        relation = self._get_reverse_relations(model).get(field_name)
+        return (relation or model._meta.get_field(field_name)).related_model
+
     def handle_connect(self, instance, field_name, data, info, is_m2m, is_reverse):
         """Handle 'connect' operation."""
         model = type(instance)
         if is_m2m:
-            field = model._meta.get_field(field_name)
+            related_model = self._related_model(model, field_name)
             manager = getattr(instance, field_name)
             ids = data if isinstance(data, list) else [data]
             for item in ids:
                 pk = self._coerce_pk(item)
                 obj = self._resolve_related_instance(
                     field_name=field_name,
-                    related_model=field.related_model,
+                    related_model=related_model,
                     pk=pk,
                     info=info,
                     operation="retrieve",
@@ -515,14 +521,14 @@ class NestedOperationHandlerBase:
         """Handle 'disconnect' operation."""
         model = type(instance)
         if is_m2m:
-            field = model._meta.get_field(field_name)
+            related_model = self._related_model(model, field_name)
             manager = getattr(instance, field_name)
             ids = data if isinstance(data, list) else [data]
             for item in ids:
                 pk = self._coerce_pk(item)
                 obj = self._resolve_related_instance(
                     field_name=field_name,
-                    related_model=field.related_model,
+                    related_model=related_model,
                     pk=pk,
                     info=info,
                     operation="retrieve",
@@ -551,6 +557,11 @@ class NestedOperationHandlerBase:
                     info=info,
                     operation="update",
                 )
+                if getattr(obj, rel.field.attname) != getattr(
+                    instance, rel.field.target_field.attname
+                ):
+                    # Belongs to another parent: not this update's to detach.
+                    self._raise_related_object_not_found(field_name, related_model, pk)
                 setattr(obj, remote_field_name, None)
                 self._save_instance(obj)
         else:
@@ -564,12 +575,12 @@ class NestedOperationHandlerBase:
         """Handle 'set' operation (replace all)."""
         model = type(instance)
         if is_m2m:
-            field = model._meta.get_field(field_name)
+            related_model = self._related_model(model, field_name)
             manager = getattr(instance, field_name)
             ids = data if isinstance(data, list) else [data]
             objs = self._resolve_related_instances(
                 field_name=field_name,
-                related_model=field.related_model,
+                related_model=related_model,
                 pks=[self._coerce_pk(item) for item in ids],
                 info=info,
                 operation="retrieve",
@@ -636,13 +647,13 @@ class NestedOperationHandlerBase:
         """Handle 'create' operation."""
         model = type(instance)
         if is_m2m:
-            field = model._meta.get_field(field_name)
+            related_model = self._related_model(model, field_name)
             manager = getattr(instance, field_name)
             items = data if isinstance(data, list) else [data]
             for item_data in items:
                 # self.handle_nested_create is available via Mixin
                 obj = self.handle_nested_create(
-                    field.related_model, item_data, info=info
+                    related_model, item_data, info=info
                 )
                 manager.add(obj)
         elif is_reverse:
@@ -669,20 +680,20 @@ class NestedOperationHandlerBase:
         # Update usually implies: find object (by ID in data?) and update it.
         # Unified input for update is usually: { where: {id: ...}, data: {...} } or just {id: ..., ...}
         if is_m2m:
-            field = model._meta.get_field(field_name)
+            related_model = self._related_model(model, field_name)
             items = data if isinstance(data, list) else [data]
             for item_data in items:
                 if "id" in item_data:
                     pk = self._coerce_pk(item_data["id"])
                     obj = self._resolve_related_instance(
                         field_name=field_name,
-                        related_model=field.related_model,
+                        related_model=related_model,
                         pk=pk,
                         info=info,
                         operation="retrieve",
                     )
                     self.handle_nested_update(
-                        field.related_model, item_data, obj, info=info
+                        related_model, item_data, obj, info=info
                     )
         elif is_reverse:
             rel = self._get_reverse_relations(model).get(field_name)

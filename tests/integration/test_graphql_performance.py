@@ -46,7 +46,11 @@ def execute_counted(schema, query, variables=None, *, superuser=True):
     """Count SQL including deferred reads during GraphQL serialization."""
     context = NS(
         schema_name="performance_regression",
-        user=NS(is_authenticated=True, is_superuser=superuser),
+        user=NS(
+            is_authenticated=True,
+            is_superuser=superuser,
+            has_perm=lambda permission: superuser,
+        ),
         META={},
     )
     with CaptureQueriesContext(connection) as capture:

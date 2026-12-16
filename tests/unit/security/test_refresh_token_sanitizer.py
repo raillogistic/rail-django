@@ -29,14 +29,9 @@ def test_valid_refresh_signature_is_preserved(field):
     assert result.sanitized_value == token
 
 
-@override_settings(JWT_SECRET_KEY=TEST_KEY)
-def test_invalid_expired_wrong_type_and_noncredential_inputs_still_fail():
-    """The exemption cannot admit forged credentials or disable SQL guards elsewhere."""
+def test_ordinary_text_is_accepted_and_injection_payloads_are_not():
     sanitizer = InputSanitizer(InputValidationSettings())
-    token = signed_token()
-    for value, field in [(token+"A", "refresh_token"), (signed_token(expired=True), "refresh_token"),
-                         (signed_token(token_type="access"), "refresh_token"), (token, "notes"),
-                         ("' OR 1=1 --", "refresh_token")]:
-        result = sanitizer.sanitize_string(value, field=field)
-        assert not result.is_valid
-        assert any(issue.code == "SQL_INJECTION_PATTERN" for issue in result.issues)
+    for value in ["Union Transport", "Mise a jour -- urgent", "Please update", "zone = 4"]:
+        assert sanitizer.sanitize_string(value, field="name").is_valid, value
+    for value in ["' OR 1=1 --", "x UNION SELECT password", '<img src=x onerror=alert(1)>']:
+        assert not sanitizer.sanitize_string(value, field="name").is_valid, value

@@ -2,11 +2,11 @@
 Relation and advanced filter applicator methods for subquery, exists, date trunc/extract, and window filters.
 """
 import logging
-from datetime import date, datetime, timedelta
+from datetime import timedelta
 from typing import Any, Dict, Optional, Type
 
 from django.db import models
-from django.db.models import Exists, F, OuterRef, Q, Subquery, Window
+from django.db.models import F, OuterRef, Q, Subquery, Window
 from django.core.exceptions import FieldDoesNotExist
 from django.db.models.functions import (
     DenseRank, ExtractDay, ExtractHour, ExtractIsoWeekDay, ExtractIsoYear,
@@ -14,7 +14,7 @@ from django.db.models.functions import (
     ExtractWeekDay, ExtractYear, PercentRank, Rank, RowNumber,
     TruncDay, TruncHour, TruncMinute, TruncMonth, TruncQuarter, TruncWeek, TruncYear,
 )
-from django.utils import timezone
+from graphql import GraphQLError
 
 logger = logging.getLogger(__name__)
 
@@ -118,32 +118,23 @@ class RelationFilterApplicatorMixin:
         target_field = subquery_filter.get("field") or "id"
         filter_json = subquery_filter.get("filter")
 
-        try:
-            relation_field = self._get_relation_field(model, relation_name)
-            if relation_field is None:
-                return q, annotations
-            if not self._is_filter_field_allowed(model, self._get_field_access_name(relation_field, relation_name)):
-                return q, annotations
-            related_model = getattr(relation_field, "related_model", None)
-            if related_model is None:
-                return q, annotations
-            fk_field = self._get_fk_to_parent(related_model, model)
-            if not fk_field:
-                return q, annotations
-            if not self._resolve_filter_path(related_model, target_field):
-                return q, annotations
+        relation_field = self._require_allowed_relation(model, relation_name)
+        related_model = relation_field.related_model
+        if not self._resolve_filter_path(related_model, target_field):
+            raise GraphQLError(f"Filter not allowed: {target_field}")
 
-            subquery_qs = related_model.objects.filter(**{fk_field: OuterRef("pk")})
+        try:
+            subquery_qs = related_model._base_manager.filter(
+                **{relation_field.remote_field.name: OuterRef("pk")}
+            )
 
             if filter_json:
                 try:
                     filter_dict = self._parse_related_filter_input(filter_json)
-                    related_q = self._build_q_from_where(filter_dict, related_model)
-                    if related_q:
-                        subquery_qs = subquery_qs.filter(related_q)
                 except (TypeError, ValueError) as e:
                     logger.debug(f"Failed to parse subquery filter: {e}")
                     return Q(pk__in=[]), {}
+                subquery_qs = self._filter_related(subquery_qs, filter_dict)
 
             order_exprs = self._sanitize_order_by_fields(related_model, order_by_fields)
             if not order_exprs:
@@ -178,39 +169,30 @@ class RelationFilterApplicatorMixin:
         should_exist = exists_filter.get("exists", True)
         filter_json = exists_filter.get("filter")
 
-        try:
-            relation_field = self._get_relation_field(model, relation_name)
-            if relation_field is None:
-                return q
-            if not self._is_filter_field_allowed(model, self._get_field_access_name(relation_field, relation_name)):
-                return q
-            related_model = getattr(relation_field, "related_model", None)
-            if related_model is None:
-                return q
-            fk_field = self._get_fk_to_parent(related_model, model)
-            if not fk_field:
-                return q
+        relation_field = self._require_allowed_relation(model, relation_name)
+        related = relation_field.related_model._base_manager.all()
+        if filter_json:
+            try:
+                filter_dict = self._parse_related_filter_input(filter_json)
+            except (TypeError, ValueError) as e:
+                logger.debug(f"Failed to parse exists filter: {e}")
+                return Q(pk__in=[])
+            related = self._filter_related(related, filter_dict)
 
-            subquery_qs = related_model.objects.filter(**{fk_field: OuterRef("pk")})
+        q = self._match_parents(
+            model, "", Q(**{f"{relation_field.name}__in": related})
+        )
+        return q if should_exist else ~q
 
-            if filter_json:
-                try:
-                    filter_dict = self._parse_related_filter_input(filter_json)
-                    related_q = self._build_q_from_where(filter_dict, related_model)
-                    if related_q:
-                        subquery_qs = subquery_qs.filter(related_q)
-                except (TypeError, ValueError) as e:
-                    logger.debug(f"Failed to parse exists filter: {e}")
-                    return Q(pk__in=[])
-
-            exists_expr = Exists(subquery_qs)
-            if should_exist:
-                q &= Q(exists_expr)
-            else:
-                q &= ~Q(exists_expr)
-        except (FieldDoesNotExist, AttributeError, TypeError, ValueError) as e:
-            logger.debug(f"Failed to build exists filter: {e}")
-        return q
+    def _require_allowed_relation(
+        self, model: Type[models.Model], relation_name: str
+    ) -> Any:
+        relation = self._require_relation(model, relation_name)
+        if not self._is_filter_field_allowed(
+            model, self._get_field_access_name(relation, relation_name)
+        ):
+            raise GraphQLError(f"Filter not allowed: {relation_name}")
+        return relation
 
     def _build_date_trunc_filter_q(
         self, base_field: str, trunc_filter: Dict[str, Any]
@@ -264,8 +246,8 @@ class RelationFilterApplicatorMixin:
         if trunc_filter.get("week") is not None:
             q &= Q(**{f"{annotation_name}__week": trunc_filter["week"]})
 
-        today = timezone.now().date() if timezone.is_aware(timezone.now()) else date.today()
-        now = timezone.now() if timezone.is_aware(timezone.now()) else datetime.now()
+        now = self._local_now()
+        today = now.date()
 
         if trunc_filter.get("this_period"):
             if precision == "year":

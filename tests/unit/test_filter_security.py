@@ -339,9 +339,7 @@ class TestApplyWhereFilterSecurity:
 
         # Should not call none() for valid filter
         with patch.object(applicator, "_build_q_from_where", return_value=MagicMock()):
-            with patch.object(applicator, "prepare_queryset_for_aggregation_filters", return_value=queryset):
-                with patch.object(applicator, "prepare_queryset_for_count_filters", return_value=queryset):
-                    applicator.apply_where_filter(queryset, where)
+            applicator.apply_where_filter(queryset, where)
 
         # none() should not be called for valid filters
         # (The mock setup is complex, so we just verify no exception raised)
@@ -352,29 +350,25 @@ class TestRegexValidationInBuildFieldQ:
 
     def test_valid_regex_applied(self):
         """Valid regex patterns should be applied to queries."""
+        from django.db.models import Q
         from rail_django.generators.filters import NestedFilterApplicator
-        from unittest.mock import MagicMock
+        from test_app.models import Category
 
         applicator = NestedFilterApplicator(schema_name="test")
 
-        # Build Q for valid regex
-        filter_value = {"regex": r"^test.*$"}
-        q = applicator._build_field_q("name", filter_value, MagicMock())
+        q = applicator._build_field_q("name", {"regex": r"^test.*$"}, Category)
 
-        # Q object should be created (not empty)
-        # The actual Q creation is complex, but we verify no exception
+        assert q == Q(name__regex=r"^test.*$")
 
-    def test_dangerous_regex_skipped(self):
-        """Dangerous regex patterns should be skipped."""
+    def test_dangerous_regex_is_an_error(self):
+        """Dropping the condition would return every row, so it must fail."""
+        import pytest
+        from graphql import GraphQLError
         from rail_django.generators.filters import NestedFilterApplicator
-        from unittest.mock import MagicMock
+        from test_app.models import Category
 
         applicator = NestedFilterApplicator(schema_name="test")
 
-        # Build Q for dangerous regex
-        filter_value = {"regex": "(.*)+"}  # ReDoS pattern
-        q = applicator._build_field_q("name", filter_value, MagicMock())
-
-        # Should return empty Q (filter skipped)
-        # The Q will be empty because the dangerous pattern is skipped
+        with pytest.raises(GraphQLError):
+            applicator._build_field_q("name", {"regex": "(.*)+"}, Category)
 

@@ -4,6 +4,7 @@ from unittest.mock import patch
 import pytest
 from django.db.models import Q
 from django.test import TestCase
+from graphql import GraphQLError
 
 from rail_django.generators.filters import (
     MAX_ALLOWED_NESTED_DEPTH,
@@ -53,9 +54,8 @@ class TestFilterGenerationRegressions(TestCase):
         )
 
         with patch("rail_django.core.meta.get_model_graphql_meta", return_value=graphql_meta):
-            q = applicator._build_field_q("description", {"eq": "secret"}, Category)
-
-        self.assertEqual(q, Q())
+            with self.assertRaises(GraphQLError):
+                applicator._build_field_q("description", {"eq": "secret"}, Category)
 
     def test_generator_rejects_depth_values_above_hard_limit(self):
         with self.assertRaises(ValueError):

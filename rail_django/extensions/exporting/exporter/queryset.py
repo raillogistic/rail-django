@@ -8,6 +8,8 @@ from typing import Any, Iterable, List, Optional, Union
 
 from django.db import models
 
+from ....security.field_permissions import check_paths_readable, check_where_readable
+
 from ..config import normalize_filter_value
 from ..exceptions import ExportError
 
@@ -298,16 +300,22 @@ class QuerysetMixin:
             queryset = self._scope_queryset(self.model.objects.all())
 
             # Apply GraphQL filters
-            if variables:
-                if not skip_validation:
+            if variables or presets:
+                if variables and not skip_validation:
                     where_input = variables.get("where", variables)
                     self.validate_filter_input(where_input)
                 queryset = self.apply_graphql_filters(
-                    queryset, variables, presets=presets
+                    queryset, variables or {}, presets=presets
                 )
 
             # Apply ordering (must come before distinct for PostgreSQL DISTINCT ON)
             ordering_fields = self._normalize_ordering(ordering)
+            if self.request is not None:
+                check_paths_readable(
+                    getattr(self.request, "user", None),
+                    self.model,
+                    [*ordering_fields, *(distinct_on or [])],
+                )
             if ordering_fields:
                 queryset = queryset.order_by(*ordering_fields)
 
@@ -353,20 +361,18 @@ class QuerysetMixin:
         Raises:
             ExportError: If filtering fails.
         """
-        if not variables:
-            return queryset
-
         # Standardize on "where" key
-        where_input = variables.get("where", variables)
-        if not where_input:
+        where_input = variables.get("where", variables) or {}
+        if not where_input and not presets:
             return queryset
         if not isinstance(where_input, dict):
             raise ExportError("where must be an object")
         normalized_where_input = self._normalize_where_input(where_input)
-        if not normalized_where_input:
-            return queryset
         if not isinstance(normalized_where_input, dict):
             raise ExportError("where must be an object")
+        user = getattr(self.request, "user", None)
+        if self.request is not None:
+            check_where_readable(user, self.model, normalized_where_input)
 
         if not self.nested_filter_applicator:
             raise ExportError(
@@ -381,7 +387,7 @@ class QuerysetMixin:
                     normalized_where_input, presets, self.model
                 )
             return self.nested_filter_applicator.apply_where_filter(
-                queryset, normalized_where_input, self.model
+                queryset, normalized_where_input, self.model, user=user
             )
         except Exception as e:
             raise ExportError(f"Filter application failed: {e}")

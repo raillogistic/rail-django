@@ -64,6 +64,7 @@ Use these references for day-to-day implementation and production maintenance.
 
 - [Deployment](operations/deployment.md)
 - [GraphQL performance without result caching](operations/graphql-performance.md)
+- [Data access update: behavior changes to check](operations/data-access-update.md)
 - [API reference](reference/api.md)
 - [CLI reference](reference/cli.md)
 - [GraphQLMeta reference](reference/meta.md)

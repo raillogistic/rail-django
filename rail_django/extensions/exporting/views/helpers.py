@@ -137,6 +137,8 @@ def enqueue_export_job(
     file_extension: str,
     group_by: Optional[str],
     export_settings: dict[str, Any],
+    presets: Optional[List[str]] = None,
+    distinct_on: Optional[List[str]] = None,
 ) -> JsonResponse:
     """Create and enqueue an export job for async processing.
 
@@ -151,6 +153,8 @@ def enqueue_export_job(
         file_extension: File extension (csv/xlsx).
         group_by: Optional grouping accessor (xlsx only).
         export_settings: Export configuration.
+        presets: Filter presets to apply.
+        distinct_on: DISTINCT ON fields.
 
     Returns:
         JsonResponse with job details.
@@ -184,6 +188,8 @@ def enqueue_export_job(
         "ordering": ordering,
         "max_rows": max_rows,
         "group_by": group_by,
+        "presets": presets,
+        "distinct_on": distinct_on,
     }
 
     # Building the queryset resolves request.tenant_id, which the worker cannot do itself.

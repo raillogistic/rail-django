@@ -129,35 +129,25 @@ class TestConditionalAggregationFilterMethods(TestCase):
     def setUp(self):
         self.applicator = NestedFilterApplicator(schema_name="test")
 
-    def test_collect_conditional_aggregation_annotations_empty(self):
-        """Empty where input should return empty annotations."""
-        annotations = self.applicator._collect_conditional_aggregation_annotations({})
-        self.assertEqual(annotations, {})
+    def test_build_conditional_aggregation_q(self):
+        """Should register a filtered aggregate and compare against it."""
+        from test_app.models import Product
 
-    def test_build_conditional_aggregation_annotations(self):
-        """Should build correct annotations with filter condition."""
-        cond_agg_filter = {
-            "field": "amount",
-            "filter": {"status": {"eq": "completed"}},
-            "count": {"gte": 5},
-        }
-
-        annotations = self.applicator._build_conditional_aggregation_annotations(
-            "orders", cond_agg_filter
+        context = {"queryset": None, "cache": {}, "annotations": {}}
+        q = self.applicator._build_q_from_where(
+            {
+                "order_items_cond_agg": {
+                    "field": "unit_price",
+                    "filter": {"quantity": {"gte": 2}},
+                    "count": {"gte": 5},
+                }
+            },
+            Product,
+            property_context=context,
         )
 
-        self.assertIn("orders_cond_count", annotations)
-
-    def test_build_conditional_aggregation_q(self):
-        """Should build Q object for conditional aggregation."""
-        cond_agg_filter = {
-            "field": "amount",
-            "count": {"gte": 5},
-        }
-
-        q = self.applicator._build_conditional_aggregation_q("orders", cond_agg_filter)
-
         self.assertIsInstance(q, Q)
+        self.assertEqual(set(context["annotations"]), {"order_items_cond_count"})
 
 
 class TestSubqueryFilterMethods(TestCase):

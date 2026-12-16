@@ -223,6 +223,8 @@ def run_export_job(job_id: str) -> None:
         variables = payload.get("variables") or {}
         max_rows = payload.get("max_rows")
         group_by = payload.get("group_by")
+        presets = payload.get("presets")
+        distinct_on = payload.get("distinct_on")
         file_extension = payload["file_extension"]
         filename = payload["filename"]
         if file_extension not in {"csv", "xlsx"}:
@@ -240,6 +242,8 @@ def run_export_job(job_id: str) -> None:
                     ordering,
                     fields=[field["accessor"] for field in parsed_fields],
                     max_rows=max_rows,
+                    presets=presets,
+                    distinct_on=distinct_on,
                 ).count()
             except Exception:
                 total_rows = None
@@ -259,6 +263,8 @@ def run_export_job(job_id: str) -> None:
                     parsed_fields=parsed_fields,
                     output=handle,
                     progress_callback=progress_callback,
+                    presets=presets,
+                    distinct_on=distinct_on,
                 )
             content_type = "text/csv; charset=utf-8"
         else:
@@ -272,6 +278,8 @@ def run_export_job(job_id: str) -> None:
                     output=handle,
                     progress_callback=progress_callback,
                     group_by=group_by,
+                    presets=presets,
+                    distinct_on=distinct_on,
                 )
             content_type = (
                 "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"

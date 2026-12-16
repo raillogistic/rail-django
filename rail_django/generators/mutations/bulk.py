@@ -10,7 +10,13 @@ from django.db import IntegrityError, models, transaction
 
 from ...core.exceptions import GraphQLAutoError
 from ...core.meta import get_model_graphql_meta
-from ..pipeline.utils import decode_global_id
+from ..pipeline.utils import (
+    decode_global_id,
+    filter_read_only_fields,
+    lock_row,
+    normalize_enum_inputs,
+    process_relation_operations,
+)
 from .errors import (
     MutationError,
     build_graphql_auto_errors,
@@ -25,6 +31,15 @@ from .methods import _wrap_with_audit
 def _resolve_lookup_id(value: Any) -> Any:
     _, decoded_id = decode_global_id(str(value))
     return decoded_id
+
+
+def _prepare_input(
+    input_data: dict[str, Any], model: type[models.Model], graphql_meta: Any
+) -> dict[str, Any]:
+    """Same clean-up as the single-object pipeline."""
+    input_data = normalize_enum_inputs(input_data, model)
+    input_data = process_relation_operations(input_data, model)
+    return filter_read_only_fields(input_data, graphql_meta, model)
 
 
 def generate_bulk_create_mutation(
@@ -64,16 +79,14 @@ def generate_bulk_create_mutation(
                 graphql_meta.ensure_operation_access("bulk_create", info=info)
 
                 def _perform_create(info, payload):
-                    instance = model(**payload)
-                    instance.full_clean()
-                    instance.save()
-                    return instance
+                    return self.nested_handler.handle_nested_create(
+                        model, payload, info=info
+                    )
 
                 audited_create = _wrap_with_audit(model, "create", _perform_create)
                 instances = []
                 for input_data in inputs:
-                    # Normalize enum inputs (GraphQL Enum -> underlying Django values)
-                    input_data = cls._normalize_enum_inputs(input_data, model)
+                    input_data = _prepare_input(input_data, model, graphql_meta)
                     input_data = self._apply_tenant_input(
                         input_data, info, model, operation="create"
                     )
@@ -86,12 +99,14 @@ def generate_bulk_create_mutation(
                 return cls(ok=True, objects=instances, errors=[])
 
             except ValidationError as e:
+                transaction.set_rollback(True)
                 return cls(
                     ok=False,
                     objects=[],
                     errors=build_validation_errors(e),
                 )
             except GraphQLAutoError as exc:
+                transaction.set_rollback(True)
                 return cls(
                     ok=False,
                     objects=[],
@@ -113,50 +128,6 @@ def generate_bulk_create_mutation(
                     )
                 ]
                 return cls(ok=False, objects=[], errors=error_objects)
-
-        @classmethod
-        def _normalize_enum_inputs(
-            cls, input_data: dict[str, Any], model: type[models.Model]
-        ) -> dict[str, Any]:
-            """
-            Purpose: Normalize GraphQL Enum inputs to their underlying Django field values for bulk create.
-            Args:
-                input_data: Single input payload from GraphQL bulk mutation list
-                model: Django model being mutated
-            Returns:
-                Dict: Input data with enum values normalized
-            Raises:
-                None
-            Example:
-                >>> normalized = BulkCreateMutation._normalize_enum_inputs({'status': SomeEnum.ACTIVE}, Book)
-                >>> isinstance(normalized['status'], str)
-                True
-            """
-            normalized: dict[str, Any] = input_data.copy()
-
-            choice_fields = {
-                f.name: f
-                for f in model._meta.get_fields()
-                if hasattr(f, "choices") and getattr(f, "choices", None)
-            }
-
-            def normalize_value(value: Any) -> Any:
-                if hasattr(value, "value") and not isinstance(value, (str, bytes)):
-                    try:
-                        return getattr(value, "value")
-                    except Exception:
-                        return value
-                if isinstance(value, list):
-                    return [normalize_value(v) for v in value]
-                if isinstance(value, dict):
-                    return {k: normalize_value(v) for k, v in value.items()}
-                return value
-
-            for field_name in choice_fields.keys():
-                if field_name in normalized:
-                    normalized[field_name] = normalize_value(normalized[field_name])
-
-            return normalized
 
     return type(
         f"BulkCreate{model_name}",
@@ -208,11 +179,9 @@ def generate_bulk_update_mutation(
                     info, model, "bulk_update", graphql_meta
                 )
                 def _perform_update(info, target, payload):
-                    for field, value in payload.items():
-                        setattr(target, field, value)
-                    target.full_clean()
-                    target.save()
-                    return target
+                    return self.nested_handler.handle_nested_update(
+                        model, payload, target, info=info
+                    )
 
                 audited_update = _wrap_with_audit(model, "update", _perform_update)
                 instances = []
@@ -220,15 +189,18 @@ def generate_bulk_update_mutation(
                     scoped = self._apply_tenant_scope(
                         model.objects.all(), info, model, operation="update"
                     )
-                    instance = scoped.get(pk=_resolve_lookup_id(input_data["id"]))
+                    pk = _resolve_lookup_id(input_data["id"])
+                    lock_row(model, pk)
+                    instance = scoped.get(pk=pk)
                     graphql_meta.ensure_operation_access(
                         "bulk_update", info=info, instance=instance
                     )
                     graphql_meta.ensure_operation_access(
                         "update", info=info, instance=instance
                     )
-                    # Normalize enum inputs for update payload
-                    update_data = cls._normalize_enum_inputs(input_data["data"], model)
+                    update_data = _prepare_input(
+                        input_data["data"], model, graphql_meta
+                    )
                     update_data = {
                         field_name: field_value
                         for field_name, field_value in update_data.items()
@@ -246,6 +218,7 @@ def generate_bulk_update_mutation(
                 return cls(ok=True, objects=instances, errors=[])
 
             except model.DoesNotExist as exc:
+                transaction.set_rollback(True)
                 return cls(
                     ok=False,
                     objects=[],
@@ -256,10 +229,12 @@ def generate_bulk_update_mutation(
                     ],
                 )
             except ValidationError as exc:
+                transaction.set_rollback(True)
                 return cls(
                     ok=False, objects=[], errors=build_validation_errors(exc)
                 )
             except GraphQLAutoError as exc:
+                transaction.set_rollback(True)
                 return cls(
                     ok=False,
                     objects=[],
@@ -285,36 +260,6 @@ def generate_bulk_update_mutation(
                         )
                     ],
                 )
-
-        @classmethod
-        def _normalize_enum_inputs(
-            cls, input_data: dict[str, Any], model: type[models.Model]
-        ) -> dict[str, Any]:
-            normalized: dict[str, Any] = input_data.copy()
-
-            choice_fields = {
-                f.name: f
-                for f in model._meta.get_fields()
-                if hasattr(f, "choices") and getattr(f, "choices", None)
-            }
-
-            def normalize_value(value: Any) -> Any:
-                if hasattr(value, "value") and not isinstance(value, (str, bytes)):
-                    try:
-                        return getattr(value, "value")
-                    except Exception:
-                        return value
-                if isinstance(value, list):
-                    return [normalize_value(v) for v in value]
-                if isinstance(value, dict):
-                    return {k: normalize_value(v) for k, v in value.items()}
-                return value
-
-            for field_name in choice_fields.keys():
-                if field_name in normalized:
-                    normalized[field_name] = normalize_value(normalized[field_name])
-
-            return normalized
 
     return type(
         f"BulkUpdate{model_name}",
@@ -399,6 +344,7 @@ def generate_bulk_delete_mutation(
                 return cls(ok=True, objects=deleted_instances, errors=[])
 
             except model.DoesNotExist as exc:
+                transaction.set_rollback(True)
                 return cls(
                     ok=False, objects=[], errors=[build_mutation_error(str(exc))]
                 )

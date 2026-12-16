@@ -21,6 +21,7 @@ except ImportError:
 
 from ...core.meta import get_model_graphql_meta
 from ...extensions.optimization import optimize_query
+from ..related_access import related_scope
 from ..types.relation_counts import prefetch_relation_counts
 from .base import (
     RESERVED_QUERY_ARGS,
@@ -140,6 +141,9 @@ def generate_list_query(
         graphene.List or DjangoFilterConnectionField for list retrieval
     """
     model_type = self.type_generator.generate_object_type(model)
+    scope_related = related_scope(
+        self._apply_tenant_scope, self.schema_name, self.type_generator
+    )
     model_name = model.__name__.lower()
     graphql_meta = get_model_graphql_meta(model)
     ordering_config = getattr(graphql_meta, "ordering_config", None)
@@ -246,6 +250,7 @@ def generate_list_query(
             kwargs.get("order_by"),
             kwargs.get("distinct_on"),
             skip_count=True,
+            info=info,
         )
 
         if self.settings.enable_pagination:
@@ -269,7 +274,7 @@ def generate_list_query(
                 ) from exc
 
         prefetch_relation_counts(
-            items, info, model, self.optimizer.analyzer, self._apply_tenant_scope
+            items, info, model, self.optimizer.analyzer, scope_related
         )
         return self._apply_field_masks(items, info, model)
 

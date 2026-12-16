@@ -138,6 +138,7 @@ Query enforcement happens in layers.
 - `max_page_size`
 - `max_grouping_buckets`
 - `max_property_ordering_results`
+- `max_nested_list_results`
 - `property_ordering_warn_on_cap`
 - `additional_lookup_fields`
 - `require_model_permissions`

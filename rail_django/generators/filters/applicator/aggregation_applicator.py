@@ -7,13 +7,13 @@ This module provides aggregation-level filter application functionality includin
 - Aggregation annotation collection and construction
 """
 
-import logging
 from typing import Any, Dict, Optional, Type
 
 from django.db import models
 from django.db.models import Avg, Count, Max, Min, Q, Sum
+from graphql import GraphQLError
 
-logger = logging.getLogger(__name__)
+from .field_applicator import relation_aggregate
 
 
 class AggregationFilterApplicatorMixin:
@@ -51,373 +51,89 @@ class AggregationFilterApplicatorMixin:
 
     def _build_aggregation_q(
         self,
-        field_path: str,
+        relation_name: str,
         agg_filter: Dict[str, Any],
+        model: Type[models.Model],
+        prefix: str = "",
+        property_context: Optional[Dict[str, Any]] = None,
     ) -> Q:
-        """
-        Build Q object for aggregation filters.
-
-        Constructs Q objects that filter on pre-computed aggregation
-        annotations.
-
-        Args:
-            field_path: Relation path for the aggregation
-            agg_filter: Aggregation filter configuration
-
-        Returns:
-            Django Q object
-        """
+        """Build the Q for an ``_agg`` filter and register its annotations."""
+        relation = self._require_relation(model, relation_name)
+        target_field = agg_filter.get("field") or "pk"
+        self._check_aggregate_path(relation, target_field)
+        path = f"{relation.name}__{target_field}"
+        functions = {
+            "sum": Sum(path),
+            "avg": Avg(path),
+            "min": Min(path),
+            "max": Max(path),
+            "count": Count(path),
+            "count_distinct": Count(path, distinct=True),
+        }
         q = Q()
-        target_field = agg_filter.get("field") or "id"
-
-        for agg_type in ("sum", "avg", "min", "max", "count", "count_distinct"):
+        for agg_type, aggregate in functions.items():
             agg_value = agg_filter.get(agg_type)
             if not isinstance(agg_value, dict):
                 continue
-            annotation_name = self._aggregation_annotation_name(
-                field_path, target_field, agg_type
+            name = self._aggregation_annotation_name(
+                f"{prefix}{relation_name}", target_field, agg_type
             )
-            q &= self._build_numeric_q(annotation_name, agg_value)
-
+            if property_context is not None:
+                property_context["annotations"][name] = relation_aggregate(
+                    model, aggregate, prefix
+                )
+            q &= self._build_numeric_q(name, agg_value)
         return q
 
-    def prepare_queryset_for_aggregation_filters(
-        self,
-        queryset: models.QuerySet,
-        where_input: Dict[str, Any],
-    ) -> models.QuerySet:
-        """
-        Prepare queryset with annotations for aggregation filters.
-
-        Traverses the where input to find all aggregation filters and
-        adds the necessary annotations to the queryset.
-
-        Args:
-            queryset: Django queryset
-            where_input: Where input dictionary
-
-        Returns:
-            Queryset with necessary aggregation annotations
-        """
-        annotations = self._collect_aggregation_annotations(where_input)
-
-        if annotations:
-            queryset = queryset.annotate(**annotations)
-
-        return queryset
-
-    def _collect_aggregation_annotations(
-        self,
-        where_input: Dict[str, Any],
-        annotations: Optional[Dict[str, Any]] = None,
-        prefix: str = "",
-    ) -> Dict[str, Any]:
-        """
-        Collect all aggregation annotations needed.
-
-        Recursively traverses the where input to find all _agg filters
-        and builds the corresponding annotation dictionary.
-
-        Args:
-            where_input: Where input dictionary
-            annotations: Accumulated annotations dictionary
-            prefix: Current field path prefix
-
-        Returns:
-            Dictionary of annotation names to aggregation expressions
-        """
-        if annotations is None:
-            annotations = {}
-
-        for key, value in where_input.items():
-            if value is None:
-                continue
-
-            if key in ("AND", "OR") and isinstance(value, list):
-                for item in value:
-                    self._collect_aggregation_annotations(item, annotations, prefix)
-                continue
-
-            if key == "NOT" and isinstance(value, dict):
-                self._collect_aggregation_annotations(value, annotations, prefix)
-                continue
-
-            if not isinstance(value, dict):
-                continue
-
-            if key.endswith("_rel"):
-                base_field = key[:-4]
-                self._collect_aggregation_annotations(
-                    value, annotations, f"{prefix}{base_field}__"
-                )
-                continue
-
-            if key.endswith("_some"):
-                base_field = key[:-5]
-                self._collect_aggregation_annotations(
-                    value, annotations, f"{prefix}{base_field}__"
-                )
-                continue
-
-            if key.endswith("_every"):
-                base_field = key[:-6]
-                self._collect_aggregation_annotations(
-                    value, annotations, f"{prefix}{base_field}__"
-                )
-                continue
-
-            if key.endswith("_none"):
-                base_field = key[:-5]
-                self._collect_aggregation_annotations(
-                    value, annotations, f"{prefix}{base_field}__"
-                )
-                continue
-
-            # Skip conditional aggregation filters - they're handled separately
-            if key.endswith("_cond_agg"):
-                continue
-
-            if key.endswith("_agg"):
-                base_field = key[:-4]
-                full_field_path = f"{prefix}{base_field}" if prefix else base_field
-                annotations.update(
-                    self._build_aggregation_annotations(full_field_path, value)
-                )
-
-        return annotations
-
-    def _build_aggregation_annotations(
-        self,
-        field_path: str,
-        agg_filter: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """
-        Build annotations for aggregation filters.
-
-        Creates Django aggregation expressions (Sum, Avg, Min, Max, Count)
-        for each aggregation type specified in the filter.
-
-        Args:
-            field_path: Relation path for the aggregation
-            agg_filter: Aggregation filter configuration
-
-        Returns:
-            Dictionary of annotation names to aggregation expressions
-        """
-        annotations: Dict[str, Any] = {}
-        target_field = agg_filter.get("field") or "id"
-
-        if target_field:
-            lookup_path = f"{field_path}__{target_field}"
-        else:
-            lookup_path = field_path
-
-        if agg_filter.get("sum") is not None:
-            annotation_name = self._aggregation_annotation_name(
-                field_path, target_field, "sum"
-            )
-            annotations[annotation_name] = Sum(lookup_path)
-
-        if agg_filter.get("avg") is not None:
-            annotation_name = self._aggregation_annotation_name(
-                field_path, target_field, "avg"
-            )
-            annotations[annotation_name] = Avg(lookup_path)
-
-        if agg_filter.get("min") is not None:
-            annotation_name = self._aggregation_annotation_name(
-                field_path, target_field, "min"
-            )
-            annotations[annotation_name] = Min(lookup_path)
-
-        if agg_filter.get("max") is not None:
-            annotation_name = self._aggregation_annotation_name(
-                field_path, target_field, "max"
-            )
-            annotations[annotation_name] = Max(lookup_path)
-
-        if agg_filter.get("count") is not None:
-            annotation_name = self._aggregation_annotation_name(
-                field_path, target_field, "count"
-            )
-            annotations[annotation_name] = Count(lookup_path)
-
-        if agg_filter.get("count_distinct") is not None:
-            annotation_name = self._aggregation_annotation_name(
-                field_path, target_field, "count_distinct"
-            )
-            annotations[annotation_name] = Count(lookup_path, distinct=True)
-
-        return annotations
+    def _check_aggregate_path(self, relation: Any, field_path: str) -> None:
+        if field_path not in ("pk", "id") and not self._resolve_filter_path(
+            relation.related_model, field_path
+        ):
+            raise GraphQLError(f"Filter not allowed: {field_path}")
 
     # =========================================================================
     # Conditional Aggregation Filter Methods
     # =========================================================================
 
-    def prepare_queryset_for_conditional_aggregation_filters(
-        self,
-        queryset: models.QuerySet,
-        where_input: Dict[str, Any],
-    ) -> models.QuerySet:
-        """
-        Prepare queryset with conditional aggregation annotations.
-
-        Conditional aggregations allow filtering the rows included in
-        the aggregation calculation.
-
-        Args:
-            queryset: Django queryset
-            where_input: Where input dictionary
-
-        Returns:
-            Queryset with conditional aggregation annotations
-        """
-        annotations = self._collect_conditional_aggregation_annotations(where_input)
-        if annotations:
-            queryset = queryset.annotate(**annotations)
-        return queryset
-
-    def _collect_conditional_aggregation_annotations(
-        self,
-        where_input: Dict[str, Any],
-        annotations: Optional[Dict[str, Any]] = None,
-        prefix: str = "",
-    ) -> Dict[str, Any]:
-        """
-        Collect all conditional aggregation annotations needed.
-
-        Recursively traverses the where input to find all _cond_agg filters
-        and builds the corresponding annotation dictionary.
-
-        Args:
-            where_input: Where input dictionary
-            annotations: Accumulated annotations dictionary
-            prefix: Current field path prefix
-
-        Returns:
-            Dictionary of annotation names to conditional aggregation expressions
-        """
-        if annotations is None:
-            annotations = {}
-
-        for key, value in where_input.items():
-            if value is None:
-                continue
-
-            if key in ("AND", "OR") and isinstance(value, list):
-                for item in value:
-                    self._collect_conditional_aggregation_annotations(
-                        item, annotations, prefix
-                    )
-                continue
-
-            if key == "NOT" and isinstance(value, dict):
-                self._collect_conditional_aggregation_annotations(
-                    value, annotations, prefix
-                )
-                continue
-
-            if not isinstance(value, dict):
-                continue
-
-            if key.endswith("_cond_agg"):
-                base_field = key[:-9]
-                full_field_path = f"{prefix}{base_field}" if prefix else base_field
-                annotations.update(
-                    self._build_conditional_aggregation_annotations(
-                        full_field_path, value
-                    )
-                )
-
-        return annotations
-
-    def _build_conditional_aggregation_annotations(
-        self,
-        field_path: str,
-        cond_agg_filter: Dict[str, Any],
-    ) -> Dict[str, Any]:
-        """
-        Build annotations for conditional aggregation filters.
-
-        Creates Django aggregation expressions with filter conditions,
-        allowing aggregation over a subset of related records.
-
-        Args:
-            field_path: Relation path for the aggregation
-            cond_agg_filter: Conditional aggregation filter configuration
-
-        Returns:
-            Dictionary of annotation names to conditional aggregation expressions
-        """
-        import json
-
-        annotations: Dict[str, Any] = {}
-        target_field = cond_agg_filter.get("field") or "id"
-        condition_json = cond_agg_filter.get("filter")
-
-        # Parse the filter condition JSON
-        condition_q = Q()
-        if condition_json:
-            try:
-                if isinstance(condition_json, str):
-                    condition_dict = json.loads(condition_json)
-                else:
-                    condition_dict = condition_json
-                # Build Q object from the condition (simple key-value for now)
-                for k, v in condition_dict.items():
-                    if isinstance(v, dict):
-                        for op, op_val in v.items():
-                            lookup = self._get_lookup_for_operator(op)
-                            if lookup:
-                                condition_q &= Q(
-                                    **{f"{field_path}__{k}__{lookup}": op_val}
-                                )
-                    else:
-                        condition_q &= Q(**{f"{field_path}__{k}": v})
-            except (json.JSONDecodeError, TypeError, ValueError) as e:
-                logger.debug(f"Failed to parse conditional filter: {e}")
-
-        lookup_path = f"{field_path}__{target_field}"
-
-        if cond_agg_filter.get("sum") is not None:
-            annotation_name = f"{field_path.replace('__', '_')}_cond_sum"
-            annotations[annotation_name] = Sum(lookup_path, filter=condition_q)
-
-        if cond_agg_filter.get("avg") is not None:
-            annotation_name = f"{field_path.replace('__', '_')}_cond_avg"
-            annotations[annotation_name] = Avg(lookup_path, filter=condition_q)
-
-        if cond_agg_filter.get("count") is not None:
-            annotation_name = f"{field_path.replace('__', '_')}_cond_count"
-            annotations[annotation_name] = Count(lookup_path, filter=condition_q)
-
-        return annotations
-
     def _build_conditional_aggregation_q(
         self,
-        field_path: str,
+        relation_name: str,
         cond_agg_filter: Dict[str, Any],
+        model: Type[models.Model],
+        prefix: str = "",
+        property_context: Optional[Dict[str, Any]] = None,
     ) -> Q:
-        """
-        Build Q object for conditional aggregation filters.
+        """Build the Q for a ``_cond_agg`` filter and register its annotations."""
+        relation = self._require_relation(model, relation_name)
+        target_field = cond_agg_filter.get("field") or "pk"
+        self._check_aggregate_path(relation, target_field)
 
-        Constructs Q objects that filter on pre-computed conditional
-        aggregation annotations.
+        condition = Q()
+        if cond_agg_filter.get("filter"):
+            try:
+                where_input = self._parse_related_filter_input(
+                    cond_agg_filter["filter"]
+                )
+            except (TypeError, ValueError) as e:
+                raise GraphQLError(f"Invalid conditional filter: {e}") from e
+            condition = Q(
+                **{
+                    f"{relation.name}__in": self._filter_related(
+                        relation.related_model._base_manager.all(), where_input
+                    )
+                }
+            )
 
-        Args:
-            field_path: Relation path for the aggregation
-            cond_agg_filter: Conditional aggregation filter configuration
-
-        Returns:
-            Django Q object
-        """
+        path = f"{relation.name}__{target_field}"
         q = Q()
-
-        for agg_type in ("sum", "avg", "count"):
+        for agg_type, function in (("sum", Sum), ("avg", Avg), ("count", Count)):
             agg_value = cond_agg_filter.get(agg_type)
             if not isinstance(agg_value, dict):
                 continue
-            annotation_name = f"{field_path.replace('__', '_')}_cond_{agg_type}"
-            q &= self._build_numeric_q(annotation_name, agg_value)
-
+            name = f"{prefix}{relation_name}_cond_{agg_type}".replace("__", "_")
+            if property_context is not None:
+                property_context["annotations"][name] = relation_aggregate(
+                    model, function(path, filter=condition), prefix
+                )
+            q &= self._build_numeric_q(name, agg_value)
         return q

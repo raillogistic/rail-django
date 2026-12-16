@@ -19,7 +19,7 @@ def test_mode_enum_value_is_not_flagged_as_sql_injection():
 def test_sql_injection_pattern_is_still_detected_for_normal_field():
     sanitizer = InputSanitizer(InputValidationSettings())
 
-    result = sanitizer.sanitize_string("SELECT * FROM users", field="name")
+    result = sanitizer.sanitize_string("x UNION SELECT password FROM users", field="name")
 
     assert result.is_valid is False
     assert any(issue.code == "SQL_INJECTION_PATTERN" for issue in result.issues)

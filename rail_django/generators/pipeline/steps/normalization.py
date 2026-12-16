@@ -97,9 +97,11 @@ class ReadOnlyFieldFilterStep(MutationStep):
         Returns:
             Context with filtered input_data
         """
-        ctx.input_data = filter_read_only_fields(ctx.input_data, ctx.graphql_meta)
+        ctx.input_data = filter_read_only_fields(
+            ctx.input_data, ctx.graphql_meta, ctx.model
+        )
         if ctx.operation == "create":
             ctx.input_data = apply_restricted_create_defaults(
-                ctx.input_data, ctx.model
+                ctx.input_data, ctx.model, user=ctx.user
             )
         return ctx

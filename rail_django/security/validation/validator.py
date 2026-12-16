@@ -324,22 +324,17 @@ class InputValidator:
         return results
 
     def _validate_generic_field(self, field_name: str, value: Any) -> Any:
-        """Apply generic validation based on field name heuristics."""
+        """Apply generic validation by value type; the model validates its own formats."""
         if value is None:
             return value
 
         if isinstance(value, str):
-            lowered = field_name.lower()
-            if "email" in lowered:
-                return FieldValidator.validate_email_field(value, sanitizer=self.sanitizer)
-            if "url" in lowered or "link" in lowered:
-                return FieldValidator.validate_url_field(value, sanitizer=self.sanitizer)
             return FieldValidator.validate_string_field(
                 value, max_length=self.settings.max_string_length,
                 field_name=field_name, sanitizer=self.sanitizer,
             )
 
-        if isinstance(value, int):
+        if isinstance(value, int) and not isinstance(value, bool):
             return FieldValidator.validate_integer_field(value)
         if isinstance(value, float):
             return FieldValidator.validate_decimal_field(value)
@@ -397,7 +392,8 @@ class InputValidator:
         """Register default field validators."""
         self.register_field_validator(
             "email",
-            lambda v: FieldValidator.validate_email_field(v, sanitizer=self.sanitizer),
+            # Blank is allowed here: the model decides whether the field is required.
+            lambda v: v and FieldValidator.validate_email_field(v, sanitizer=self.sanitizer),
             replace=force,
         )
         self.register_field_validator(

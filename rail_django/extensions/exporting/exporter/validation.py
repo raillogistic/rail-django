@@ -24,13 +24,13 @@ from ..exceptions import ExportError
 # Import field permissions
 try:
     from ....security.field_permissions import (
-        FieldAccessLevel,
         FieldContext,
+        FieldVisibility,
         field_permission_manager,
     )
 except ImportError:
-    FieldAccessLevel = None
     FieldContext = None
+    FieldVisibility = None
     field_permission_manager = None
 
 
@@ -47,7 +47,7 @@ class ValidationMixin:
         Returns:
             True if access is allowed, False otherwise.
         """
-        if not field_permission_manager or not FieldContext or not FieldAccessLevel:
+        if not field_permission_manager or not FieldContext or not FieldVisibility:
             return True
         if not user or not getattr(user, "is_authenticated", False):
             return False
@@ -66,8 +66,9 @@ class ValidationMixin:
                 operation_type="read",
                 model_class=current_model,
             )
-            access_level = field_permission_manager.get_field_access_level(context)
-            if access_level == FieldAccessLevel.NONE:
+            # Masked fields too: the file would contain the real value.
+            visibility, _ = field_permission_manager.get_field_visibility(context)
+            if visibility != FieldVisibility.VISIBLE:
                 return False
 
             field = self._resolve_model_field(current_model, part)

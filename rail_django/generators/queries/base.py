@@ -11,6 +11,7 @@ from typing import Any, Dict, FrozenSet, List, Optional, Tuple, Type
 
 from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured
 from django.db import models
+from graphql import GraphQLError
 
 from .exceptions import (
     FilterApplicationError,
@@ -106,6 +107,8 @@ class QueryFilterPipeline:
         """
         queryset = self.context.queryset
 
+        self._check_readable(self.context.kwargs.get("where"))
+
         # 1. Apply saved filter (merges into where)
         self._apply_saved_filter()
 
@@ -143,33 +146,20 @@ class QueryFilterPipeline:
         if not saved_filter_id or not self.context.filter_applicator:
             return
 
-        try:
-            from ...saved_filter import SavedFilter
+        saved = self._load_saved_filter(saved_filter_id)
+        if saved is None:
+            # Ignoring it would return every row instead of the filtered ones.
+            raise GraphQLError(f"Saved filter not found: {saved_filter_id}")
+        if saved.filter_json:
+            self._check_readable(saved.filter_json)
+            self._update_usage_stats(saved)
+            self._where = self._merge_where(saved.filter_json, self._get_current_where())
 
-            saved = self._load_saved_filter(saved_filter_id)
-            if saved and saved.filter_json:
-                self._update_usage_stats(saved)
-                self._where = self._merge_where(saved.filter_json, self._get_current_where())
-        except ImportError:
-            logger.debug("SavedFilter model not available")
-        except (models.ObjectDoesNotExist, ValueError, TypeError) as e:
-            # Specific exceptions for database/data issues
-            logger.warning(
-                f"Failed to load saved filter '{saved_filter_id}': {e}",
-                extra={"saved_filter_id": saved_filter_id, "error_type": type(e).__name__},
-            )
-        except AttributeError as e:
-            # Missing attributes on saved filter object
-            logger.warning(
-                f"Saved filter '{saved_filter_id}' has invalid structure: {e}",
-                extra={"saved_filter_id": saved_filter_id},
-            )
-        except Exception as e:
-            # Catch-all for unexpected errors, log with full context
-            logger.exception(
-                f"Unexpected error applying saved filter '{saved_filter_id}'",
-                extra={"saved_filter_id": saved_filter_id},
-            )
+    def _check_readable(self, where: Any) -> None:
+        from ...security.field_permissions import check_where_readable
+
+        user = getattr(self.context.info.context, "user", None)
+        check_where_readable(user, self.context.model, where)
 
     def _load_saved_filter(self, name_or_id: str):
         """
@@ -257,7 +247,10 @@ class QueryFilterPipeline:
         where = self._get_current_where()
         if where and self.context.filter_applicator:
             return self.context.filter_applicator.apply_where_filter(
-                queryset, where, self.context.model
+                queryset,
+                where,
+                self.context.model,
+                user=getattr(self.context.info.context, "user", None),
             )
         return queryset
 
@@ -329,6 +322,21 @@ class QueryFilterPipeline:
         return self.context.filter_applicator._deep_merge(base, override)
 
 
+def add_primary_key_ordering(
+    model: Type[models.Model], order_by: List[str]
+) -> List[str]:
+    """
+    Break ties on the primary key.
+
+    Without it the database may order equal rows differently for each page, so
+    some rows show up twice and others never.
+    """
+    if any(spec.lstrip("-") in ("pk", model._meta.pk.name) for spec in order_by):
+        return order_by
+    descending = bool(order_by) and order_by[-1].startswith("-")
+    return [*order_by, "-pk" if descending else "pk"]
+
+
 # =============================================================================
 # Query Ordering Helper
 # =============================================================================
@@ -368,6 +376,7 @@ class QueryOrderingHelper:
         order_by: Optional[List[str]],
         distinct_on: Optional[List[str]] = None,
         skip_count: bool = False,
+        info: Any = None,
     ) -> Tuple[models.QuerySet, Optional[List[Any]], bool, Optional[int]]:
         """
         Apply ordering to queryset.
@@ -385,6 +394,19 @@ class QueryOrderingHelper:
         uncapped_total = None
 
         normalized = self.qg._normalize_ordering_specs(order_by, self.ordering_config)
+        if info is not None:
+            from ...security.field_permissions import check_paths_readable
+
+            default = set(getattr(self.ordering_config, "default", None) or [])
+            check_paths_readable(
+                getattr(info.context, "user", None),
+                self.model,
+                [
+                    spec
+                    for spec in [*normalized, *(distinct_on or [])]
+                    if spec not in default
+                ],
+            )
 
         if not normalized and not distinct_on:
             return queryset, None, False, None
@@ -397,6 +419,7 @@ class QueryOrderingHelper:
 
             # Split into DB and property specs
             db_specs, prop_specs = self.qg._split_order_specs(self.model, normalized)
+            db_specs = add_primary_key_ordering(self.model, db_specs)
 
             # Apply distinct on if specified
             if distinct_on:

@@ -14,6 +14,7 @@ from unittest.mock import Mock
 
 import graphene
 import pytest
+from django.contrib.auth.models import User
 from django.contrib.contenttypes.models import ContentType
 from django.test import TestCase
 
@@ -220,7 +221,9 @@ class TestGenericRelationResolverExecution(TestCase):
         """The resolver should return only attachments for the correct object."""
         product_type = self.type_generator.generate_object_type(Product)
         resolver = getattr(product_type, "resolve_attachments")
-        info = SimpleNamespace(context=SimpleNamespace())
+        info = SimpleNamespace(
+            context=SimpleNamespace(user=User(is_superuser=True))
+        )
 
         result = list(resolver(self.product, info))
         self.assertEqual(len(result), 2)
@@ -232,7 +235,9 @@ class TestGenericRelationResolverExecution(TestCase):
         """The count resolver should return the correct number."""
         product_type = self.type_generator.generate_object_type(Product)
         resolver = getattr(product_type, "resolve_attachments_count")
-        info = SimpleNamespace(context=SimpleNamespace())
+        info = SimpleNamespace(
+            context=SimpleNamespace(user=User(is_superuser=True))
+        )
 
         count = resolver(self.product, info)
         self.assertEqual(count, 2)
@@ -241,7 +246,9 @@ class TestGenericRelationResolverExecution(TestCase):
         """The stats resolver should return correct total_count."""
         product_type = self.type_generator.generate_object_type(Product)
         resolver = getattr(product_type, "resolve_attachments_stats")
-        info = SimpleNamespace(context=SimpleNamespace())
+        info = SimpleNamespace(
+            context=SimpleNamespace(user=User(is_superuser=True))
+        )
 
         stats = resolver(self.product, info)
         self.assertEqual(stats["total_count"], 2)
@@ -264,7 +271,9 @@ class TestGenericRelationResolverExecution(TestCase):
 
         product_type = self.type_generator.generate_object_type(Product)
         resolver = getattr(product_type, "resolve_attachments")
-        info = SimpleNamespace(context=SimpleNamespace())
+        info = SimpleNamespace(
+            context=SimpleNamespace(user=User(is_superuser=True))
+        )
 
         # Original product should still have only 2
         result = list(resolver(self.product, info))
@@ -288,7 +297,9 @@ class TestGenericRelationResolverExecution(TestCase):
 
         product_type = self.type_generator.generate_object_type(Product)
         resolver = getattr(product_type, "resolve_attachments")
-        info = SimpleNamespace(context=SimpleNamespace())
+        info = SimpleNamespace(
+            context=SimpleNamespace(user=User(is_superuser=True))
+        )
 
         # Product should still only see its own attachments
         result = list(resolver(self.product, info))
@@ -300,7 +311,9 @@ class TestGenericRelationResolverExecution(TestCase):
         """The resolver should use _prefetched_objects_cache when available."""
         product_type = self.type_generator.generate_object_type(Product)
         resolver = getattr(product_type, "resolve_attachments")
-        info = SimpleNamespace(context=SimpleNamespace())
+        info = SimpleNamespace(
+            context=SimpleNamespace(user=User(is_superuser=True))
+        )
 
         # Simulate prefetch cache
         sentinel = [Mock(name="cached_attachment")]

@@ -75,6 +75,7 @@ class ModelExporterBase:
         self.schema_name = schema_name or app_name or "default"
         self.model = self._load_model()
         self.request = request
+        self._accessor_paths: dict[str, str] = {}
         self._visible_pks: dict[type, Optional[set[Any]]] = {}
         self.logger = logging.getLogger(__name__)
 
@@ -199,7 +200,12 @@ class ModelExporterBase:
         """
         if not accessor:
             return accessor
+        resolved = self._accessor_paths.get(accessor)
+        if resolved is None:
+            resolved = self._accessor_paths[accessor] = self._walk_accessor(accessor)
+        return resolved
 
+    def _walk_accessor(self, accessor: str) -> str:
         parts = accessor.replace("__", ".").split(".")
         current_model = self.model
         resolved_parts: list[str] = []

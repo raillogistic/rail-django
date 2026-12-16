@@ -19,6 +19,12 @@ class AppConfig(AppConfig):
             dispatch_uid="rail_django.sqlite_connection_configuration",
         )
 
+        # Not left to ``rail_django.security``'s own AppConfig: projects only install
+        # ``rail_django``, and stale permission decisions would never be invalidated.
+        from rail_django.security.signals import connect_permission_cache_signals
+
+        connect_permission_cache_signals()
+
         # Register existing templates for models that might have been loaded early
         try:
             from rail_django.extensions.templating.registry import (

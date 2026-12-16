@@ -38,11 +38,12 @@ class RelationOperationProcessor:
         Process all operations for a relation field uniformly.
         Expected operations_data: { "connect": [...], "create": [...] }
         """
-        model = type(instance)
-        # Determine relation model if not passed? 
-        # We rely on handler to pass correct context or we introspect.
-        # But iterating operations is standard.
-        
+        if is_reverse:
+            relation = self.handler._get_reverse_relations(type(instance)).get(field_name)
+            if getattr(relation, "many_to_many", False):
+                # Both sides of a many-to-many are edited through their manager.
+                is_m2m, is_reverse = True, False
+
         # Order: set -> disconnect -> connect -> create -> update
         order = ["set", "disconnect", "connect", "create", "update"]
         

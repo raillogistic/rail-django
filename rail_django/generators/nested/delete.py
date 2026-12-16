@@ -1,8 +1,7 @@
 """
 Nested Delete Operations Mixin
 
-This module provides the mixin class for handling cascade delete operations
-and validation utilities for nested operations.
+This module provides the mixin class validating nested operation payloads.
 """
 
 from typing import Any, Optional, Type
@@ -13,87 +12,12 @@ from django.db import models
 
 class NestedDeleteMixin:
     """
-    Mixin class providing nested delete and validation functionality.
+    Mixin class providing nested payload validation.
 
     This mixin handles:
-    - Cascade delete operations with configurable rules
     - Nested data validation
-    - Circular reference detection
     - Field value validation
     """
-
-    def handle_cascade_delete(
-        self, instance: models.Model, cascade_rules: Optional[dict[str, str]] = None
-    ) -> list[str]:
-        """
-        Handles cascade delete operations with configurable cascade rules.
-
-        Args:
-            instance: Model instance to delete
-            cascade_rules: Dictionary mapping field names to cascade actions
-                          ('CASCADE', 'PROTECT', 'SET_NULL', 'SET_DEFAULT')
-
-        Returns:
-            List of deleted object descriptions
-        """
-        deleted_objects = []
-
-        try:
-            # Get all related objects
-            related_objects = []
-            for field in instance._meta.get_fields():
-                if hasattr(field, "related_model") and hasattr(
-                    field, "get_accessor_name"
-                ):
-                    accessor_name = field.get_accessor_name()
-                    if hasattr(instance, accessor_name):
-                        related_manager = getattr(instance, accessor_name)
-                        if hasattr(related_manager, "all"):
-                            related_objects.extend(list(related_manager.all()))
-
-            # Apply cascade rules
-            for related_obj in related_objects:
-                field_name = related_obj._meta.model_name
-                cascade_action = (
-                    cascade_rules.get(field_name, "CASCADE")
-                    if cascade_rules
-                    else "CASCADE"
-                )
-
-                if cascade_action == "CASCADE":
-                    # Recursively delete related objects
-                    nested_deleted = self.handle_cascade_delete(
-                        related_obj, cascade_rules
-                    )
-                    deleted_objects.extend(nested_deleted)
-                elif cascade_action == "PROTECT":
-                    # Prevent deletion if related objects exist
-                    raise ValidationError(
-                        f"Cannot delete {instance._meta.model_name} because it has "
-                        f"related {field_name} objects"
-                    )
-                elif cascade_action == "SET_NULL":
-                    # Set foreign key to NULL (if nullable)
-                    for fk_field in related_obj._meta.get_fields():
-                        if (
-                            isinstance(fk_field, models.ForeignKey)
-                            and fk_field.related_model == instance._meta.model
-                            and fk_field.null
-                        ):
-                            setattr(related_obj, fk_field.name, None)
-                            related_obj.save()
-
-            # Delete the main instance
-            instance_description = f"{instance._meta.model_name}(id={instance.pk})"
-            instance.delete()
-            deleted_objects.append(instance_description)
-
-            return deleted_objects
-
-        except Exception as e:
-            raise ValidationError(
-                f"Failed to delete {instance._meta.model_name}: {str(e)}"
-            )
 
     def validate_nested_data(
         self,
@@ -115,10 +39,6 @@ class NestedDeleteMixin:
         errors = []
 
         try:
-            # Check for circular references
-            if self._has_circular_reference(model, input_data):
-                errors.append("Circular reference detected in nested data")
-
             # Validate required fields for create operations
             if operation == "create":
                 required_fields = [
@@ -213,55 +133,6 @@ class NestedDeleteMixin:
             )
 
         return errors
-
-    def _has_circular_reference(
-        self,
-        model: type[models.Model],
-        input_data: dict[str, Any],
-        visited_models: Optional[set[type[models.Model]]] = None,
-    ) -> bool:
-        """
-        Checks for circular references in nested data.
-
-        Args:
-            model: Django model class being checked
-            input_data: Input data to check for circular references
-            visited_models: Set of models already visited in the chain
-
-        Returns:
-            bool: True if circular reference detected, False otherwise
-        """
-        if visited_models is None:
-            visited_models = set()
-
-        if model in visited_models:
-            return True
-
-        visited_models.add(model)
-
-        for field_name, value in input_data.items():
-            if isinstance(value, dict) and hasattr(model, field_name):
-                # Only check for circularity if we are actually going to recurse
-                # into nested data (create or update)
-                if not any(k in value for k in ("create", "update")):
-                    continue
-
-                try:
-                    field = model._meta.get_field(field_name)
-                    if hasattr(field, "related_model"):
-                        # If the related model is the same as current, it's a self-reference.
-                        # We allow it because the input data tree is finite.
-                        if field.related_model == model:
-                            continue
-
-                        if self._has_circular_reference(
-                            field.related_model, value, visited_models.copy()
-                        ):
-                            return True
-                except Exception:
-                    continue
-
-        return False
 
     def _validate_field_value(self, field: models.Field, value: Any) -> list[str]:
         """

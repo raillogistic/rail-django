@@ -147,7 +147,7 @@ class TestSavedFilters:
             is_shared=False
         )
 
-        # Admin user tries to use it (should fail/ignore)
+        # Another user's private filter must fail, not fall back to every row.
         query = """
         query {
             productList(savedFilter: "private_filter") {
@@ -156,18 +156,5 @@ class TestSavedFilters:
         }
         """
         result = gql_client.execute(query)
-        assert result.get("errors") is None
-        # Should return all productList because filter was ignored (not found)
-        productList = result["data"]["productList"]
-        assert len(productList) == 1
-        assert productList[0]["name"] == "Secret" 
-        # Note: In this specific test setup with 1 product, ignoring the filter 
-        # also returns the product. Let's make it clearer.
-        
-        _create_product("Public", 10.00)
-        result = gql_client.execute(query)
-        productList = result["data"]["productList"]
-        # If filter applied, we'd see 1. If ignored (default all), we see 2.
-        assert len(productList) == 2
-
-
+        assert "Saved filter not found" in result["errors"][0]["message"]
+        assert result["data"]["productList"] is None

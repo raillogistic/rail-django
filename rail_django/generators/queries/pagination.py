@@ -14,6 +14,7 @@ from django.db import connections, models
 
 from ...core.meta import get_model_graphql_meta
 from ...extensions.optimization import optimize_query
+from ..related_access import related_scope
 from ..types.relation_counts import prefetch_relation_counts
 from .base import (
     RESERVED_QUERY_ARGS,
@@ -290,6 +291,9 @@ def generate_paginated_query(
     filter_model = result_model or model
     model_type = self.type_generator.generate_object_type(result_model)
     model_name = result_model.__name__.lower()
+    scope_related = related_scope(
+        self._apply_tenant_scope, self.schema_name, self.type_generator
+    )
 
     # Create dynamic connection type
     connection_name = f"{result_model.__name__}PaginatedConnection"
@@ -426,6 +430,7 @@ def generate_paginated_query(
             kwargs.get("order_by"),
             kwargs.get("distinct_on"),
             skip_count=skip_count,
+            info=info,
         )
 
         if skip_count:
@@ -455,7 +460,7 @@ def generate_paginated_query(
             )
 
             prefetch_relation_counts(
-                items, info, result_model, self.optimizer.analyzer, self._apply_tenant_scope
+                items, info, result_model, self.optimizer.analyzer, scope_related
             )
             items = self._apply_field_masks(items, info, model)
             return PaginatedResult(items=items, page_info=page_info)
@@ -512,7 +517,7 @@ def generate_paginated_query(
         )
 
         prefetch_relation_counts(
-            items, info, result_model, self.optimizer.analyzer, self._apply_tenant_scope
+            items, info, result_model, self.optimizer.analyzer, scope_related
         )
         items = self._apply_field_masks(items, info, model)
         return PaginatedResult(items=items, page_info=page_info)

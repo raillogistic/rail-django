@@ -66,6 +66,9 @@ class FieldFormatter:
                 formatted = value.strftime("%Y-%m-%d")
         elif isinstance(value, Decimal):
             formatted = float(value)
+        elif isinstance(value, (int, float)):
+            # Spreadsheets keep 15 significant digits; longer identifiers stay text.
+            formatted = value if abs(value) < 10**15 else str(value)
         elif isinstance(value, models.Model):
             # For related objects, return string representation
             formatted = str(value)

@@ -555,7 +555,7 @@ class TestNestedFilterApplicator(TestCase):
         where_input = {
             "tags_count": {"gte": 2}
         }
-        q = self.applicator._build_count_q("tags", {"gte": 2})
+        q = self.applicator._build_q_from_where(where_input, Post)
 
         self.assertIsInstance(q, Q)
 
@@ -703,60 +703,33 @@ class TestCountAnnotations(TestCase):
     def setUp(self):
         self.applicator = NestedFilterApplicator()
 
-    def test_collect_count_annotations_simple(self):
-        """Should collect count annotation for simple _count filter."""
-        where_input = {"tags_count": {"gte": 2}}
-        annotations = self.applicator._collect_count_annotations(where_input)
+    def _aliases(self, where_input, model=Post):
+        context = {"queryset": None, "cache": {}, "annotations": {}}
+        self.applicator._build_q_from_where(
+            where_input, model, property_context=context
+        )
+        return set(context["annotations"])
 
-        self.assertIn("tags_count_annotation", annotations)
-        self.assertEqual(annotations["tags_count_annotation"], "tags")
+    def test_count_annotation_simple(self):
+        self.assertEqual(
+            self._aliases({"tags_count": {"gte": 2}}), {"tags_count_annotation"}
+        )
 
-    def test_collect_aggregation_annotations_simple(self):
-        """Should collect aggregation annotations for simple _agg filter."""
-        where_input = {
-            "order_items_agg": {
-                "field": "unit_price",
-                "sum": {"gte": 100},
-            }
-        }
-        annotations = self.applicator._collect_aggregation_annotations(where_input)
+    def test_aggregation_annotation_simple(self):
+        self.assertEqual(
+            self._aliases(
+                {"order_items_agg": {"field": "unit_price", "sum": {"gte": 100}}},
+                Product,
+            ),
+            {"order_items_agg_unit_price_sum"},
+        )
 
-        self.assertIn("order_items_agg_unit_price_sum", annotations)
-
-    def test_collect_count_annotations_nested_in_and(self):
-        """Should collect count annotations nested in AND."""
-        where_input = {
-            "AND": [
-                {"tags_count": {"gte": 1}},
-                {"comments_count": {"eq": 5}}
-            ]
-        }
-        annotations = self.applicator._collect_count_annotations(where_input)
-
-        self.assertIn("tags_count_annotation", annotations)
-        self.assertIn("comments_count_annotation", annotations)
-
-    def test_collect_count_annotations_nested_in_or(self):
-        """Should collect count annotations nested in OR."""
-        where_input = {
-            "OR": [
-                {"tags_count": {"gt": 0}},
-                {"comments_count": {"gt": 0}}
-            ]
-        }
-        annotations = self.applicator._collect_count_annotations(where_input)
-
-        self.assertIn("tags_count_annotation", annotations)
-        self.assertIn("comments_count_annotation", annotations)
-
-    def test_collect_count_annotations_nested_in_not(self):
-        """Should collect count annotations nested in NOT."""
-        where_input = {
-            "NOT": {"tags_count": {"eq": 0}}
-        }
-        annotations = self.applicator._collect_count_annotations(where_input)
-
-        self.assertIn("tags_count_annotation", annotations)
+    def test_count_annotations_nested_in_logical_operators(self):
+        both = {"tags_count_annotation", "comments_count_annotation"}
+        conditions = [{"tags_count": {"gte": 1}}, {"comments_count": {"eq": 5}}]
+        self.assertEqual(self._aliases({"AND": conditions}), both)
+        self.assertEqual(self._aliases({"OR": conditions}), both)
+        self.assertEqual(self._aliases({"NOT": {"AND": conditions}}), both)
 
 
 class TestConvenienceFunctions(TestCase):
@@ -831,18 +804,6 @@ class TestComplexFilterScenarios(TestCase):
         q = self.applicator._build_q_from_where(where_input, Post)
 
         self.assertIsInstance(q, Q)
-
-    def test_multiple_count_filters(self):
-        """Multiple count filters in one query."""
-        where_input = {
-            "AND": [
-                {"tags_count": {"gte": 1}},
-                {"comments_count": {"lte": 10}}
-            ]
-        }
-        annotations = self.applicator._collect_count_annotations(where_input)
-
-        self.assertEqual(len(annotations), 2)
 
     def test_filter_with_all_string_operators(self):
         """Using multiple string operators together."""

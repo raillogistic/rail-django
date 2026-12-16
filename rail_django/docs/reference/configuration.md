@@ -24,6 +24,7 @@ RAIL_DJANGO_GRAPHQL = {
         "default_page_size": 20,
         "max_page_size": 100,
         "max_property_ordering_results": 2000,
+        "max_nested_list_results": 2000,  # larger nested lists are refused; 0 = no limit
         "property_ordering_warn_on_cap": True,
         "additional_lookup_fields": {},
         "require_model_permissions": True,

@@ -126,6 +126,23 @@ class ExcelExportMixin:
             left=medium_side, right=medium_side, top=medium_side, bottom=medium_side
         )
 
+        def cell_style(font, fill, alignment, border):
+            """Register a style once; assigning it per cell property is most of the cost."""
+            cell = WriteOnlyCell(worksheet)
+            cell.font = font
+            cell.fill = fill
+            cell.alignment = alignment
+            cell.border = border
+            return cell._style
+
+        row_num_style = cell_style(
+            row_num_font, row_num_fill, row_num_alignment, cell_border
+        )
+        even_row_style = cell_style(
+            data_font, even_row_fill, data_alignment, cell_border
+        )
+        odd_row_style = cell_style(data_font, odd_row_fill, data_alignment, cell_border)
+
         # Parse field configurations
         if parsed_fields is None:
             parsed_fields = self.validate_fields(
@@ -208,25 +225,19 @@ class ExcelExportMixin:
                 worksheet.row_dimensions[sheet_row].height = 22
             sheet_row += 1
 
-        def write_data_row(instance: Any, row_fill: PatternFill) -> None:
+        def write_data_row(instance: Any, row_style: Any) -> None:
             nonlocal row_counter, sheet_row, processed
             row_counter += 1
             if write_only:
                 row = []
                 num_cell = WriteOnlyCell(worksheet, value=row_counter)
-                num_cell.font = row_num_font
-                num_cell.fill = row_num_fill
-                num_cell.alignment = row_num_alignment
-                num_cell.border = cell_border
+                num_cell._style = row_num_style
                 row.append(num_cell)
                 for col_idx, parsed_field in enumerate(parsed_fields):
                     accessor = parsed_field["accessor"]
                     value = self.get_field_value(instance, accessor)
                     cell = WriteOnlyCell(worksheet, value=value)
-                    cell.font = data_font
-                    cell.fill = row_fill
-                    cell.alignment = data_alignment
-                    cell.border = cell_border
+                    cell._style = row_style
                     row.append(cell)
                     val_len = len(str(value)) if value else 0
                     if val_len > column_widths[col_idx + 1]:
@@ -234,18 +245,12 @@ class ExcelExportMixin:
                 worksheet.append(row)
             else:
                 num_cell = worksheet.cell(row=sheet_row, column=1, value=row_counter)
-                num_cell.font = row_num_font
-                num_cell.fill = row_num_fill
-                num_cell.alignment = row_num_alignment
-                num_cell.border = cell_border
+                num_cell._style = row_num_style
                 for col_num, parsed_field in enumerate(parsed_fields, 2):
                     accessor = parsed_field["accessor"]
                     value = self.get_field_value(instance, accessor)
                     cell = worksheet.cell(row=sheet_row, column=col_num, value=value)
-                    cell.font = data_font
-                    cell.fill = row_fill
-                    cell.alignment = data_alignment
-                    cell.border = cell_border
+                    cell._style = row_style
                     val_len = len(str(value)) if value else 0
                     if val_len > column_widths[col_num - 1]:
                         column_widths[col_num - 1] = min(val_len, 50)
@@ -284,12 +289,16 @@ class ExcelExportMixin:
                     header_fill,
                 )
                 for instance in group["rows"]:
-                    row_fill = even_row_fill if (row_counter + 1) % 2 == 0 else odd_row_fill
-                    write_data_row(instance, row_fill)
+                    row_style = (
+                        even_row_style if (row_counter + 1) % 2 == 0 else odd_row_style
+                    )
+                    write_data_row(instance, row_style)
         else:
             for instance in queryset.iterator(chunk_size=chunk_size):
-                row_fill = even_row_fill if (row_counter + 1) % 2 == 0 else odd_row_fill
-                write_data_row(instance, row_fill)
+                row_style = (
+                    even_row_style if (row_counter + 1) % 2 == 0 else odd_row_style
+                )
+                write_data_row(instance, row_style)
 
         # Apply column widths and additional formatting (non write-only only)
         if not write_only:

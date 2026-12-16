@@ -97,7 +97,7 @@ EXPORT_DEFAULTS = {
     "sensitive_fields": DEFAULT_SENSITIVE_FIELDS,
     "require_export_fields": False,
     "require_model_permissions": True,
-    "require_field_permissions": False,
+    "require_field_permissions": True,
     "required_permissions": [],
     "allow_callables": False,
     "allow_dunder_access": False,

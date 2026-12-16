@@ -20,6 +20,7 @@ class QueryGeneratorSettings:
     max_page_size: int = 100
     max_grouping_buckets: int = 200
     max_property_ordering_results: int = 2000
+    max_nested_list_results: int = 2000
     property_ordering_warn_on_cap: bool = True
     enable_estimated_counts: bool = True
     estimated_count_min_rows: int = 50000

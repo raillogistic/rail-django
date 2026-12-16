@@ -125,10 +125,35 @@ def has_restricted_field_default(
     )
 
 
+def _can_write_field(
+    user: Any, model_class: type["models.Model"], field_name: str
+) -> bool:
+    from rail_django.config_proxy import get_setting
+
+    from .manager import field_permission_manager
+    from .types import FieldAccessLevel, FieldContext
+
+    if not get_setting("security_settings.enable_field_permissions", True):
+        return True
+    return field_permission_manager.get_field_access_level(
+        FieldContext(
+            user=user,
+            field_name=field_name,
+            operation_type="create",
+            model_class=model_class,
+        )
+    ) in (FieldAccessLevel.WRITE, FieldAccessLevel.ADMIN)
+
+
 def apply_restricted_field_defaults(
-    input_data: dict[str, Any], model_class: type["models.Model"]
+    input_data: dict[str, Any], model_class: type["models.Model"], user: Any = None
 ) -> dict[str, Any]:
-    """Inject restricted field fallbacks for missing fields in create payloads."""
+    """
+    Inject fallbacks for missing fields the user is not allowed to write.
+
+    A user who may write the field gets no fallback: a forgotten price must be
+    reported, not saved as 0. Without a user the caller vouches for the fallback.
+    """
     if not isinstance(input_data, dict):
         return input_data
     if model_class is None:
@@ -140,6 +165,8 @@ def apply_restricted_field_defaults(
             continue
         fallback = resolve_restricted_field_default(model_class, field_name)
         if fallback is RESTRICTED_FIELD_DEFAULT_NOT_SET:
+            continue
+        if user is not None and _can_write_field(user, model_class, field_name):
             continue
         result[field_name] = fallback
     return result

@@ -26,6 +26,7 @@ from .list import (
     generate_list_query as _generate_list_query,
     generate_single_query as _generate_single_query,
 )
+from ..related_access import enforce_view_permission
 from .ordering import (
     apply_count_annotations_for_ordering as _apply_count_annotations_for_ordering,
     apply_property_ordering as _apply_property_ordering,
@@ -77,6 +78,7 @@ class QueryGenerator:
             self.settings = QueryGeneratorSettings.from_schema(schema_name)
         else:
             self.settings = settings
+        type_generator.query_settings = self.settings
 
         # Initialize performance and security components
         self.query_optimizer = get_query_optimizer(schema_name)
@@ -392,30 +394,14 @@ class QueryGenerator:
         operation: str,
         graphql_meta=None,
     ) -> None:
-        if not getattr(
-            self.authorization_manager.settings, "enable_authorization", True
-        ):
-            return
-        if not getattr(self.settings, "require_model_permissions", True):
-            return
-        if graphql_meta is not None and self._has_operation_guard(
-            graphql_meta, operation
-        ):
-            return
-
-        user = getattr(getattr(info, "context", None), "user", None)
-        if not user or not getattr(user, "is_authenticated", False):
-            raise GraphQLError("Authentication required")
-
-        codename = getattr(self.settings, "model_permission_codename", "view")
-        codename = str(codename or "").strip()
-        if not codename:
-            return
-
-        permission_name = self._build_model_permission_name(model, codename)
-        has_perm = getattr(user, "has_perm", None)
-        if not callable(has_perm) or not has_perm(permission_name):
-            raise GraphQLError(f"Permission required: {permission_name}")
+        enforce_view_permission(
+            info,
+            model,
+            operation,
+            graphql_meta,
+            settings=self.settings,
+            authorization_settings=self.authorization_manager.settings,
+        )
 
     def generate_single_query(
         self, model: type[models.Model], manager_name: str = "objects"
@@ -453,36 +439,6 @@ class QueryGenerator:
                 operation_name=operation_name,
             ),
         )
-
-    def add_filtering_support(
-        self, query: graphene.Field, model: type[models.Model]
-    ) -> graphene.Field:
-        """
-        Adds filtering capabilities to an existing query field.
-        """
-        filter_class = self.type_generator.generate_filter_type(model)
-        if not filter_class:
-            return query
-
-        # Add filter arguments to the query
-        for name, field in filter_class.base_filters.items():
-            query.args[name] = graphene.Argument(
-                self.type_generator.FIELD_TYPE_MAP.get(type(field), graphene.String)
-            )
-
-        # Wrap the original resolver to apply filters
-        original_resolver = query.resolver
-
-        def filtered_resolver(root: Any, info: graphene.ResolveInfo, **kwargs):
-            result = original_resolver(root, info, **kwargs)
-            if isinstance(result, models.QuerySet):
-                result = self._apply_tenant_scope(result, info, model, operation="list")
-                filterset = filter_class(kwargs, result)
-                return filterset.qs
-            return result
-
-        query.resolver = filtered_resolver
-        return query
 
     def generate_grouping_query(
         self, model: type[models.Model], manager_name: str = "objects"

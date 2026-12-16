@@ -90,59 +90,6 @@ class TestNestedOperationHandler:
         assert handler.max_depth == 10
 
 
-class TestCircularReferenceDetection:
-    """Tests for circular reference detection."""
-
-    def test_finite_self_reference_is_not_treated_as_circular(self):
-        """Finite self-references are valid nested input trees."""
-        from rail_django.generators.nested import NestedOperationHandler
-
-        handler = NestedOperationHandler()
-
-        # Create a mock model that references itself
-        mock_model = MagicMock()
-        mock_model.__name__ = "Author"
-
-        mock_field = MagicMock()
-        mock_field.related_model = mock_model  # Self-reference
-
-        mock_model._meta.get_field.return_value = mock_field
-        mock_model._meta.get_fields.return_value = [mock_field]
-
-        # Self-referencing data
-        input_data = {"author": {"author": {}}}
-
-        assert handler._has_circular_reference(mock_model, input_data) is False
-
-    def test_has_circular_reference_no_cycle(self):
-        """Should not detect circular reference when there is none."""
-        from rail_django.generators.nested import NestedOperationHandler
-
-        handler = NestedOperationHandler()
-
-        # Create mock models without circular reference
-        mock_author = MagicMock()
-        mock_author.__name__ = "Author"
-
-        mock_book = MagicMock()
-        mock_book.__name__ = "Book"
-
-        # Author -> Book relationship (no cycle)
-        mock_field = MagicMock()
-        mock_field.related_model = mock_book
-
-        mock_author._meta.get_field.return_value = mock_field
-        mock_author._meta.get_fields.return_value = [mock_field]
-
-        # Book has no fields that could create cycle
-        mock_book._meta.get_field.side_effect = Exception()
-        mock_book._meta.get_fields.return_value = []
-
-        input_data = {"book": {"title": "Test"}}
-
-        assert handler._has_circular_reference(mock_author, input_data) is False
-
-
 class TestReverseRelationsProcessing:
     """Tests for reverse relations processing."""
 

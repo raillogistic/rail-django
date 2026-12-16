@@ -134,7 +134,7 @@ class ValidationError(GraphQLAutoError):
         validation_errors: dict[str, list[str]] = None,
         **kwargs,
     ):
-        details = kwargs.get("details", {})
+        details = dict(kwargs.pop("details", None) or {})
         if validation_errors:
             details["validation_errors"] = validation_errors
 
@@ -165,7 +165,7 @@ class PermissionError(GraphQLAutoError):
         required_permission: str = None,
         **kwargs,
     ):
-        details = kwargs.get("details", {})
+        details = dict(kwargs.pop("details", None) or {})
         if required_permission:
             details["required_permission"] = required_permission
 
@@ -184,7 +184,7 @@ class ResourceNotFoundError(GraphQLAutoError):
         resource_id: str = None,
         **kwargs,
     ):
-        details = kwargs.get("details", {})
+        details = dict(kwargs.pop("details", None) or {})
         if resource_type:
             details["resource_type"] = resource_type
         if resource_id:
@@ -207,7 +207,7 @@ class SecurityError(GraphQLAutoError):
         threat_type: str = None,
         **kwargs,
     ):
-        details = kwargs.get("details", {})
+        details = dict(kwargs.pop("details", None) or {})
         if threat_type:
             details["threat_type"] = threat_type
 
@@ -229,7 +229,7 @@ class RateLimitError(GraphQLAutoError):
         limit: int = None,
         **kwargs,
     ):
-        details = kwargs.get("details", {})
+        details = dict(kwargs.pop("details", None) or {})
         if retry_after:
             details["retry_after"] = retry_after
         if limit:
@@ -253,7 +253,7 @@ class QueryComplexityError(GraphQLAutoError):
         max_complexity: int = None,
         **kwargs,
     ):
-        details = kwargs.get("details", {})
+        details = dict(kwargs.pop("details", None) or {})
         if complexity:
             details["complexity"] = complexity
         if max_complexity:
@@ -277,7 +277,7 @@ class QueryDepthError(GraphQLAutoError):
         max_depth: int = None,
         **kwargs,
     ):
-        details = kwargs.get("details", {})
+        details = dict(kwargs.pop("details", None) or {})
         if depth:
             details["depth"] = depth
         if max_depth:
@@ -302,7 +302,7 @@ class FileUploadError(GraphQLAutoError):
         max_size: int = None,
         **kwargs,
     ):
-        details = kwargs.get("details", {})
+        details = dict(kwargs.pop("details", None) or {})
         if file_name:
             details["file_name"] = file_name
         if file_size:

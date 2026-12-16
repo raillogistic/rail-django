@@ -12,6 +12,7 @@ from django.db.models import Count, ForeignKey, ManyToManyField, OneToOneField
 from django.utils.translation import gettext_lazy as _
 
 from ...core.meta import get_model_graphql_meta
+from ...security.field_permissions import check_paths_readable, check_where_readable
 
 # Translatable label for empty/null group values
 EMPTY_GROUP_LABEL = _("Not specified")
@@ -123,6 +124,16 @@ def generate_grouping_query(
         if field is None:
             return []
 
+        user = getattr(info.context, "user", None)
+        where = kwargs.get("where")
+        basic_filters = {
+            k: v
+            for k, v in kwargs.items()
+            if k not in ["where", "group_by", "order_by", "limit", "include"]
+        }
+        check_paths_readable(user, model, [group_by, *basic_filters])
+        check_where_readable(user, model, where)
+
         limit = kwargs.get("limit") or max_buckets
         try:
             limit = int(limit)
@@ -135,30 +146,21 @@ def generate_grouping_query(
         queryset = self._apply_tenant_scope(
             queryset, info, model, operation="list"
         )
+        if graphql_meta.has_custom_resolver("list"):
+            queryset = graphql_meta.apply_custom_resolver(
+                "list", queryset, info, **kwargs
+            )
 
         # Apply query optimization first
         queryset = self.optimizer.optimize_queryset(queryset, info, model)
 
         # Apply nested 'where' filtering (Prisma/Hasura style)
-        where = kwargs.get("where")
         if where and nested_filter_applicator:
             queryset = nested_filter_applicator.apply_where_filter(
-                queryset, where, model
+                queryset, where, model, user=user
             )
 
         # Apply basic filtering
-        basic_filters = {
-            k: v
-            for k, v in kwargs.items()
-            if k
-            not in [
-                "where",
-                "group_by",
-                "order_by",
-                "limit",
-                "include",
-            ]
-        }
         if basic_filters and filter_class:
             filterset = filter_class(basic_filters, queryset)
             if filterset.is_valid():

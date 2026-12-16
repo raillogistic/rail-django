@@ -7,6 +7,9 @@ code duplication and provide reusable building blocks for pipeline steps.
 
 from typing import Any, Optional, TYPE_CHECKING
 
+from django.core.exceptions import ValidationError
+from django.db import connections, router
+
 from ...security.field_permissions.defaults import apply_restricted_field_defaults
 
 if TYPE_CHECKING:
@@ -231,35 +234,79 @@ def get_mandatory_fields(
     return mandatory
 
 
+def lock_row(model: type["models.Model"], pk: Any) -> None:
+    """
+    Lock a row until the transaction ends, before it is read for an update.
+
+    An update saves every column, so a concurrent write made between the read and
+    the save would be lost. A separate query keeps the lock independent of joins or
+    DISTINCT in the model's manager.
+    """
+    connection = connections[router.db_for_write(model)]
+    if not (connection.features.has_select_for_update and connection.in_atomic_block):
+        return
+    try:
+        rows = model._base_manager.using(connection.alias).filter(pk=pk)
+        # NO KEY UPDATE lets other transactions insert rows that reference this one.
+        rows = rows.select_for_update(no_key=connection.features.has_select_for_no_key_update)
+        rows.order_by().values_list("pk").first()
+    except (TypeError, ValueError, ValidationError):
+        pass  # Malformed id: the lookup itself reports it.
+
+
 def filter_read_only_fields(
-    input_data: dict[str, Any], graphql_meta
+    input_data: dict[str, Any], graphql_meta, model=None
 ) -> dict[str, Any]:
     """
-    Remove read-only fields from input data.
+    Remove read-only fields from input data, including nested create/update payloads.
 
     Args:
         input_data: The input data to filter
         graphql_meta: GraphQLMeta instance with field_config
+        model: Model of the payload, needed to reach nested relations
 
     Returns:
         Dict with read-only fields removed
     """
-    if graphql_meta is None:
-        return input_data
-
     field_config = getattr(graphql_meta, "field_config", None)
-    if not field_config:
-        return input_data
+    read_only = set(getattr(field_config, "read_only", None) or [])
+    result = {k: v for k, v in input_data.items() if k not in read_only}
+    if model is None:
+        return result
 
-    read_only = set(getattr(field_config, "read_only", []) or [])
-    if not read_only:
-        return input_data
+    from ...core.meta import get_model_graphql_meta
 
-    return {k: v for k, v in input_data.items() if k not in read_only}
+    related_models = {}
+    for field in model._meta.get_fields():
+        if field.is_relation and field.related_model:
+            accessor = getattr(field, "get_accessor_name", None)
+            related_models[accessor() if accessor else field.name] = field.related_model
+
+    for name, value in result.items():
+        related_model = related_models.get(name)
+        if related_model is None or not isinstance(value, dict):
+            continue
+        related_meta = get_model_graphql_meta(related_model)
+        operations = dict(value)
+        for operation in ("create", "update"):
+            payload = operations.get(operation)
+            if isinstance(payload, dict):
+                operations[operation] = filter_read_only_fields(
+                    payload, related_meta, related_model
+                )
+            elif isinstance(payload, list):
+                operations[operation] = [
+                    filter_read_only_fields(item, related_meta, related_model)
+                    if isinstance(item, dict)
+                    else item
+                    for item in payload
+                ]
+        result[name] = operations
+    return result
 
 
 def apply_restricted_create_defaults(
-    input_data: dict[str, Any], model: type["models.Model"]
+    input_data: dict[str, Any], model: type["models.Model"], user: Any = None
 ) -> dict[str, Any]:
     """
     Inject defaults for restricted fields omitted from create payloads.
@@ -267,7 +314,7 @@ def apply_restricted_create_defaults(
     This prevents create flows from failing when required model fields are
     intentionally non-writable for the caller and have a configured fallback.
     """
-    return apply_restricted_field_defaults(input_data, model)
+    return apply_restricted_field_defaults(input_data, model, user=user)
 
 
 def auto_populate_created_by(

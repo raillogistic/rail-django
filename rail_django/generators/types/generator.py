@@ -82,6 +82,8 @@ class TypeGenerator:
         else:
             self.mutation_settings = mutation_settings
 
+        # Set by the QueryGenerator that shares these types.
+        self.query_settings = None
         self.query_optimizer = get_query_optimizer(schema_name)
         self.custom_scalars = get_enabled_scalars(schema_name)
         self._update_field_type_map()

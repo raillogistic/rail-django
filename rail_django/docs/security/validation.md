@@ -50,6 +50,10 @@ RAIL_DJANGO_GRAPHQL = {
 }
 ```
 
+SQL injection detection only rejects unmistakable payloads (`' OR 1=1`,
+`UNION SELECT`). Django already parameterizes every query, so ordinary words such
+as "union" or "update" are accepted.
+
 ## Validate and sanitize payloads
 
 For explicit sanitize-and-raise behavior, use the sanitizer API.

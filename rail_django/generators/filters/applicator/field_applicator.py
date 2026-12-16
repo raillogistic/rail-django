@@ -8,12 +8,26 @@ from datetime import date, datetime, timedelta
 from typing import Any, Dict, Optional, Type
 
 from django.db import models
-from django.db.models import Count, Exists, F, OuterRef, Q
+from django.db.models import Count, Exists, F, OuterRef, Q, Subquery
 from django.core.exceptions import FieldDoesNotExist
+from django.utils import timezone
 from graphql import GraphQLError
 
 logger = logging.getLogger(__name__)
 DEFAULT_MAX_REGEX_LENGTH = 500
+
+
+def relation_aggregate(
+    model: Type[models.Model], aggregate: Any, prefix: str = ""
+) -> Subquery:
+    """Aggregate a relation per parent, so several aggregates never multiply."""
+    return Subquery(
+        model._base_manager.filter(pk=OuterRef(f"{prefix}pk"))
+        .order_by()
+        .values("pk")
+        .annotate(_rail_value=aggregate)
+        .values("_rail_value")
+    )
 
 
 class FieldFilterApplicatorMixin:
@@ -31,6 +45,10 @@ class FieldFilterApplicatorMixin:
         from ..security import FilterSecurityError, validate_regex_pattern
 
         q = Q()
+        outer_prefix = prefix
+        if self._is_to_many(model, field_name):
+            # A join would repeat the parent once per matching related row.
+            prefix = ""
         full_field_path = f"{prefix}{field_name}" if prefix else field_name
 
         # Handle relation suffixes
@@ -45,70 +63,21 @@ class FieldFilterApplicatorMixin:
                 property_context=property_context,
             )
 
-        if field_name.endswith("_some"):
-            relation_name = field_name[:-5]
-            relation_field = self._get_relation_field(model, relation_name)
-            related_model = getattr(relation_field, "related_model", None)
-            return self._build_q_from_where(
-                filter_value,
-                related_model or model,
-                f"{prefix}{relation_name}__",
-                property_context=property_context,
-            )
-
-        if field_name.endswith("_every"):
-            base_field = field_name[:-6]
-            try:
-                relation_field = self._get_relation_field(model, base_field)
-                if relation_field is not None:
-                    related_model = getattr(relation_field, "related_model", None)
-                    if related_model is not None:
-                        matching_q = self._build_q_from_where(
-                            filter_value,
-                            related_model,
-                            "",
-                            property_context=property_context,
-                        )
-                        fk_field = self._get_fk_to_parent(related_model, model)
-                        if fk_field:
-                            non_matching = related_model.objects.filter(
-                                **{fk_field: OuterRef("pk")}
-                            ).exclude(matching_q)
-                            has_children = related_model.objects.filter(
-                                **{fk_field: OuterRef("pk")}
-                            )
-                            return Q(Exists(has_children)) & ~Q(Exists(non_matching))
-            except (FieldDoesNotExist, AttributeError, TypeError, ValueError) as e:
-                logger.debug(
-                    f"Could not build optimized _every filter for {base_field}: {e}"
+        for suffix in ("_some", "_every", "_none"):
+            if field_name.endswith(suffix):
+                return self._build_relation_q(
+                    field_name[: -len(suffix)], suffix, filter_value, model, prefix
                 )
-            relation_field = self._get_relation_field(model, base_field)
-            related_model = getattr(relation_field, "related_model", None)
-            return self._build_q_from_where(
-                filter_value,
-                related_model or model,
-                f"{prefix}{base_field}__",
-                property_context=property_context,
-            )
-
-        if field_name.endswith("_none"):
-            relation_name = field_name[:-5]
-            relation_field = self._get_relation_field(model, relation_name)
-            related_model = getattr(relation_field, "related_model", None)
-            return ~self._build_q_from_where(
-                filter_value,
-                related_model or model,
-                f"{prefix}{relation_name}__",
-                property_context=property_context,
-            )
 
         if field_name.endswith("_cond_agg"):
             return self._build_conditional_aggregation_q(
-                full_field_path[:-9], filter_value
+                field_name[:-9], filter_value, model, prefix, property_context
             )
 
         if field_name.endswith("_agg"):
-            return self._build_aggregation_q(full_field_path[:-4], filter_value)
+            return self._build_aggregation_q(
+                field_name[:-4], filter_value, model, prefix, property_context
+            )
 
         # Check ArrayField
         try:
@@ -132,7 +101,9 @@ class FieldFilterApplicatorMixin:
             except FieldDoesNotExist:
                 pass
             if not is_real_field:
-                return self._build_count_q(field_name[:-6], filter_value)
+                return self._build_count_q(
+                    field_name[:-6], filter_value, model, prefix, property_context
+                )
 
         if (
             prefix == ""
@@ -146,7 +117,7 @@ class FieldFilterApplicatorMixin:
             )
 
         if not self._is_filter_field_allowed(model, field_name):
-            return q
+            raise GraphQLError(f"Filter not allowed: {field_name}")
 
         # Regular field filter
         for op, op_value in filter_value.items():
@@ -154,7 +125,7 @@ class FieldFilterApplicatorMixin:
                 continue
             lookup = self._get_lookup_for_operator(op)
             if not lookup:
-                continue
+                raise GraphQLError(f"Unknown filter operator: {field_name}.{op}")
 
             # Validate regex patterns
             if lookup in ("regex", "iregex"):
@@ -172,8 +143,8 @@ class FieldFilterApplicatorMixin:
                         op_value, max_length=max_regex_len, check_redos=reject_unsafe
                     )
                 except FilterSecurityError as e:
-                    logger.warning(f"Rejected unsafe regex filter: {e}")
-                    continue
+                    # Dropping the condition would return every row.
+                    raise GraphQLError(str(e)) from e
 
             if (
                 lookup == "between"
@@ -193,7 +164,13 @@ class FieldFilterApplicatorMixin:
                 "past_year",
             ):
                 if op_value:
-                    date_q = self._build_temporal_q(full_field_path, lookup)
+                    field = self._get_relation_field(model, field_name)
+                    date_q = self._build_temporal_q(
+                        full_field_path,
+                        lookup,
+                        date_only=isinstance(field, models.DateField)
+                        and not isinstance(field, models.DateTimeField),
+                    )
                     if date_q:
                         q &= date_q
             elif lookup == "in":
@@ -204,7 +181,64 @@ class FieldFilterApplicatorMixin:
                 q &= ~Q(**{f"{full_field_path}__exact": op_value})
             else:
                 q &= Q(**{f"{full_field_path}__{lookup}": op_value})
+        if q and self._is_to_many(model, field_name):
+            return self._match_parents(model, outer_prefix, q)
         return q
+
+    def _is_to_many(self, model: Type[models.Model], field_path: str) -> bool:
+        """Return True when a field path crosses a to-many relation."""
+        for part in field_path.split("__"):
+            field = self._get_relation_field(model, part)
+            if field is None:
+                return False
+            if getattr(field, "many_to_many", False) or getattr(
+                field, "one_to_many", False
+            ):
+                return True
+            model = getattr(field, "related_model", None)
+            if model is None:
+                return False
+        return False
+
+    def _match_parents(
+        self, model: Type[models.Model], prefix: str, condition: Q
+    ) -> Q:
+        """Match rows of ``model`` (reached through ``prefix``) without duplicating them."""
+        return Q(
+            Exists(
+                model._base_manager.filter(pk=OuterRef(f"{prefix}pk")).filter(condition)
+            )
+        )
+
+    def _require_relation(self, model: Type[models.Model], name: str) -> Any:
+        relation = self._get_relation_field(model, name)
+        if relation is None or getattr(relation, "related_model", None) is None:
+            raise GraphQLError(f"Unknown relation in filter: {name}")
+        return relation
+
+    def _build_relation_q(
+        self,
+        relation_name: str,
+        quantifier: str,
+        where_input: Dict[str, Any],
+        model: Type[models.Model],
+        prefix: str,
+    ) -> Q:
+        """Build a ``_some`` / ``_every`` / ``_none`` condition as a subquery."""
+        relation = self._require_relation(model, relation_name)
+        related = relation.related_model._base_manager.all()
+        matching = self._filter_related(related, where_input)
+
+        def has(queryset: models.QuerySet) -> Q:
+            return self._match_parents(
+                model, prefix, Q(**{f"{relation.name}__in": queryset})
+            )
+
+        if quantifier == "_some":
+            return has(matching)
+        if quantifier == "_none":
+            return ~has(matching)
+        return has(related) & ~has(related.exclude(pk__in=matching.values("pk")))
 
     def _is_property_field(self, model: Type[models.Model], field_name: str) -> bool:
         try:
@@ -247,7 +281,8 @@ class FieldFilterApplicatorMixin:
                 )
 
             matching_ids: list[Any] = []
-            for instance in base_queryset:
+            # A property may read columns the optimizer left out.
+            for instance in base_queryset.defer(None):
                 try:
                     value = getattr(instance, field_name)
                 except Exception:
@@ -474,22 +509,26 @@ class FieldFilterApplicatorMixin:
         if lookup == "today":
             if not operand:
                 return True
-            today = date.today()
+            today = self._local_now().date()
             if isinstance(value, datetime):
-                return value.date() == today
+                return self._local_date(value) == today
             if isinstance(value, date):
                 return value == today
             return False
         if lookup == "yesterday":
             if not operand:
                 return True
-            yesterday = date.today() - timedelta(days=1)
+            yesterday = self._local_now().date() - timedelta(days=1)
             if isinstance(value, datetime):
-                return value.date() == yesterday
+                return self._local_date(value) == yesterday
             if isinstance(value, date):
                 return value == yesterday
             return False
         return False
+
+    @staticmethod
+    def _local_date(value: datetime) -> date:
+        return (timezone.localtime(value) if timezone.is_aware(value) else value).date()
 
     def _build_numeric_q(self, field_path: str, filter_value: Dict[str, Any]) -> Q:
         """Build Q object for numeric-like filters."""
@@ -517,63 +556,22 @@ class FieldFilterApplicatorMixin:
                 q &= Q(**{f"{field_path}__{lookup}": op_value})
         return q
 
-    def _build_count_q(self, field_name: str, filter_value: Dict[str, Any]) -> Q:
-        """Build Q object for count filter."""
-        q = Q()
-        annotation_name = f"{field_name}_count_annotation"
-        for op, op_value in filter_value.items():
-            if op_value is None:
-                continue
-            if op == "eq":
-                q &= Q(**{annotation_name: op_value})
-            elif op == "neq":
-                q &= ~Q(**{annotation_name: op_value})
-            elif op == "gt":
-                q &= Q(**{f"{annotation_name}__gt": op_value})
-            elif op == "gte":
-                q &= Q(**{f"{annotation_name}__gte": op_value})
-            elif op == "lt":
-                q &= Q(**{f"{annotation_name}__lt": op_value})
-            elif op == "lte":
-                q &= Q(**{f"{annotation_name}__lte": op_value})
-        return q
-
-    def prepare_queryset_for_count_filters(
-        self, queryset: models.QuerySet, where_input: Dict[str, Any]
-    ) -> models.QuerySet:
-        """Prepare queryset with annotations for count filters."""
-        annotations = self._collect_count_annotations(where_input, model=queryset.model)
-        for annotation_name, field_name in annotations.items():
-            queryset = queryset.annotate(**{annotation_name: Count(field_name)})
-        return queryset
-
-    def _collect_count_annotations(
+    def _build_count_q(
         self,
-        where_input: Dict[str, Any],
-        annotations: Optional[Dict[str, str]] = None,
-        model: Optional[Type[models.Model]] = None,
-    ) -> Dict[str, str]:
-        """Collect all count annotations needed."""
-        if annotations is None:
-            annotations = {}
-        for key, value in where_input.items():
-            if key in ("AND", "OR") and isinstance(value, list):
-                for item in value:
-                    self._collect_count_annotations(item, annotations, model)
-            elif key == "NOT" and isinstance(value, dict):
-                self._collect_count_annotations(value, annotations, model)
-            elif key.endswith("_count") and isinstance(value, dict):
-                is_real_field = False
-                if model:
-                    try:
-                        model._meta.get_field(key)
-                        is_real_field = True
-                    except FieldDoesNotExist:
-                        pass
-                if not is_real_field:
-                    base_field = key[:-6]
-                    annotations[f"{base_field}_count_annotation"] = base_field
-        return annotations
+        relation_name: str,
+        filter_value: Dict[str, Any],
+        model: Type[models.Model],
+        prefix: str = "",
+        property_context: Optional[Dict[str, Any]] = None,
+    ) -> Q:
+        """Build Q object for count filter."""
+        relation = self._require_relation(model, relation_name)
+        name = f"{prefix}{relation_name}_count_annotation".replace("__", "_")
+        if property_context is not None:
+            property_context["annotations"][name] = relation_aggregate(
+                model, Count(relation.name), prefix
+            )
+        return self._build_numeric_q(name, filter_value)
 
     def prepare_queryset_for_computed_filters(
         self,
@@ -642,7 +640,7 @@ class FieldFilterApplicatorMixin:
         fields = search_input.get("fields") if isinstance(search_input, dict) else None
         if isinstance(fields, str):
             fields = [fields]
-        if not fields:
+        if fields is None:
             fields = self._get_quick_mixin().get_default_quick_filter_fields(model)
         fields = [
             field_path

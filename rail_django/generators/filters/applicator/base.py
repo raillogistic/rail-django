@@ -2,7 +2,7 @@
 Base filter applicator with core logic for applying nested filter inputs to Django querysets.
 """
 import logging
-from datetime import date, timedelta
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Type
 
 from django.db import models
@@ -213,6 +213,7 @@ class BaseFilterApplicatorMixin:
         where_input: Dict[str, Any],
         model: Optional[Type[models.Model]] = None,
         quick_filter_fields: Optional[List[str]] = None,
+        user: Any = None,
     ) -> models.QuerySet:
         """Apply a where filter to a queryset. Main entry point for filter application."""
         from ..security import FilterSecurityError, validate_filter_complexity
@@ -234,9 +235,7 @@ class BaseFilterApplicatorMixin:
                 if meta_quick_fields:
                     quick_filter_fields = meta_quick_fields
                 else:
-                    quick_filter_fields = self._get_quick_mixin().get_default_quick_filter_fields(
-                        model
-                    )
+                    quick_filter_fields = self._default_search_fields(model, user)
             except (ImportError, AttributeError):
                 pass
 
@@ -273,9 +272,6 @@ class BaseFilterApplicatorMixin:
         date_extract_filters = {k: where_input.pop(k) for k in list(where_input.keys()) if k.endswith("_extract")}
 
         # Prepare queryset with annotations
-        queryset = self.prepare_queryset_for_aggregation_filters(queryset, where_input)
-        queryset = self.prepare_queryset_for_conditional_aggregation_filters(queryset, where_input)
-        queryset = self.prepare_queryset_for_count_filters(queryset, where_input)
         queryset = self.prepare_queryset_for_computed_filters(queryset, where_input, model)
 
         if window_filter and self.filtering_settings and getattr(self.filtering_settings, "enable_window_filters", False):
@@ -287,15 +283,22 @@ class BaseFilterApplicatorMixin:
         )
 
         # Build main Q object
-        property_context = {"queryset": queryset, "cache": {}}
+        property_context = {"queryset": queryset, "cache": {}, "annotations": {}}
         q_object = self._build_q_from_where(
             where_input, model, property_context=property_context
         )
+        if property_context["annotations"]:
+            queryset = queryset.alias(**property_context["annotations"])
 
         # Apply full-text search
         if search_input and self.filtering_settings and self.filtering_settings.enable_full_text_search:
             if isinstance(search_input, str):
                 search_input = {"query": search_input}
+            if not search_input.get("fields"):
+                search_input = {
+                    **search_input,
+                    "fields": self._default_search_fields(model, user),
+                }
             search_q, search_annotations = self._build_fts_q(search_input, model)
             if search_annotations:
                 queryset = queryset.annotate(**search_annotations)
@@ -306,6 +309,8 @@ class BaseFilterApplicatorMixin:
         if quick_value:
             quick_q = self._get_quick_mixin().build_quick_filter_q(model, quick_value, quick_filter_fields)
             if quick_q:
+                if any(self._is_to_many(model, path) for path in quick_filter_fields):
+                    quick_q = self._match_parents(model, "", quick_q)
                 q_object &= quick_q
 
         # Apply historical filters
@@ -377,6 +382,29 @@ class BaseFilterApplicatorMixin:
 
         return queryset
 
+    def _default_search_fields(self, model: Type[models.Model], user: Any) -> List[str]:
+        """Default text-search fields, without those the user may not read."""
+        from ....security.field_permissions import is_path_readable
+
+        fields = self._get_quick_mixin().get_default_quick_filter_fields(model)
+        if user is None:
+            return fields
+        return [field for field in fields if is_path_readable(user, model, field)]
+
+    def _filter_related(
+        self, queryset: models.QuerySet, where_input: Dict[str, Any]
+    ) -> models.QuerySet:
+        """Apply a nested where input to a queryset of related rows."""
+        model = queryset.model
+        queryset = self.prepare_queryset_for_computed_filters(
+            queryset, where_input, model
+        )
+        context = {"queryset": queryset, "cache": {}, "annotations": {}}
+        q = self._build_q_from_where(where_input, model, property_context=context)
+        if context["annotations"]:
+            queryset = queryset.alias(**context["annotations"])
+        return queryset.filter(q) if q else queryset
+
     def _build_q_from_where(
         self,
         where_input: Dict[str, Any],
@@ -438,7 +466,7 @@ class BaseFilterApplicatorMixin:
             "contains": "contains", "icontains": "icontains",
             "starts_with": "startswith", "istarts_with": "istartswith",
             "ends_with": "endswith", "iends_with": "iendswith",
-            "in_": "in", "not_in": "not_in", "is_null": "isnull",
+            "in_": "in", "in": "in", "not_in": "not_in", "is_null": "isnull",
             "regex": "regex", "iregex": "iregex", "between": "between",
             "date": "date", "year": "year", "month": "month", "day": "day",
             "week_day": "week_day", "hour": "hour",
@@ -450,39 +478,50 @@ class BaseFilterApplicatorMixin:
         }
         return operator_map.get(op)
 
-    def _build_temporal_q(self, field_path: str, temporal_filter: str) -> Optional[Q]:
+    @staticmethod
+    def _local_now() -> datetime:
+        """Current time in the active time zone (``now().date()`` would be the UTC day)."""
+        now = timezone.now()
+        return timezone.localtime(now) if timezone.is_aware(now) else now
+
+    def _build_temporal_q(
+        self, field_path: str, temporal_filter: str, date_only: bool = False
+    ) -> Optional[Q]:
         """Build Q object for temporal filters (today, yesterday, this_week, etc.)."""
-        today = timezone.now().date() if timezone.is_aware(timezone.now()) else date.today()
+        today = self._local_now().date()
+
+        # A DateField has no ``__date`` transform.
+        field_path = field_path if date_only else f"{field_path}__date"
 
         if temporal_filter == "today":
-            return Q(**{f"{field_path}__date": today})
+            return Q(**{field_path: today})
         elif temporal_filter == "yesterday":
-            return Q(**{f"{field_path}__date": today - timedelta(days=1)})
+            return Q(**{field_path: today - timedelta(days=1)})
         elif temporal_filter == "this_week":
             week_start = today - timedelta(days=today.weekday())
-            return Q(**{f"{field_path}__date__range": [week_start, week_start + timedelta(days=6)]})
+            return Q(**{f"{field_path}__range": [week_start, week_start + timedelta(days=6)]})
         elif temporal_filter == "past_week":
             this_week_start = today - timedelta(days=today.weekday())
             past_week_start = this_week_start - timedelta(days=7)
-            return Q(**{f"{field_path}__date__range": [past_week_start, this_week_start - timedelta(days=1)]})
+            return Q(**{f"{field_path}__range": [past_week_start, this_week_start - timedelta(days=1)]})
         elif temporal_filter == "this_month":
             month_start = today.replace(day=1)
             if today.month == 12:
                 next_month = today.replace(year=today.year + 1, month=1, day=1)
             else:
                 next_month = today.replace(month=today.month + 1, day=1)
-            return Q(**{f"{field_path}__date__range": [month_start, next_month - timedelta(days=1)]})
+            return Q(**{f"{field_path}__range": [month_start, next_month - timedelta(days=1)]})
         elif temporal_filter == "past_month":
             this_month_start = today.replace(day=1)
             if this_month_start.month == 1:
                 past_month_start = this_month_start.replace(year=this_month_start.year - 1, month=12, day=1)
             else:
                 past_month_start = this_month_start.replace(month=this_month_start.month - 1, day=1)
-            return Q(**{f"{field_path}__date__range": [past_month_start, this_month_start - timedelta(days=1)]})
+            return Q(**{f"{field_path}__range": [past_month_start, this_month_start - timedelta(days=1)]})
         elif temporal_filter == "this_year":
-            return Q(**{f"{field_path}__date__range": [today.replace(month=1, day=1), today.replace(month=12, day=31)]})
+            return Q(**{f"{field_path}__range": [today.replace(month=1, day=1), today.replace(month=12, day=31)]})
         elif temporal_filter == "past_year":
-            return Q(**{f"{field_path}__date__range": [
+            return Q(**{f"{field_path}__range": [
                 today.replace(year=today.year - 1, month=1, day=1),
                 today.replace(year=today.year - 1, month=12, day=31)
             ]})
@@ -502,14 +541,3 @@ class BaseFilterApplicatorMixin:
             pass
         return None
 
-    def _get_fk_to_parent(
-        self, related_model: Type[models.Model], parent_model: Type[models.Model]
-    ) -> Optional[str]:
-        """Find the FK field in related_model pointing to parent_model."""
-        try:
-            for field in related_model._meta.get_fields():
-                if hasattr(field, "related_model") and field.related_model == parent_model:
-                    return field.name
-        except (AttributeError, TypeError):
-            pass
-        return None

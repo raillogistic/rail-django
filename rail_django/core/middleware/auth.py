@@ -12,6 +12,7 @@ from decimal import Decimal
 
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models
+from graphene.utils.str_converters import to_camel_case, to_snake_case
 from graphql import GraphQLError
 
 from .base import BaseMiddleware
@@ -559,6 +560,22 @@ class FieldPermissionMiddleware(BaseMiddleware):
 
         return updated_kwargs
 
+    @staticmethod
+    def _model_field_name(info: Any, field_name: str) -> str:
+        """Rules use Django names (``cost_price``); GraphQL sends ``costPrice``."""
+        graphene_type = getattr(getattr(info, "parent_type", None), "graphene_type", None)
+        if not isinstance(graphene_type, type):
+            return to_snake_case(field_name)
+        names = graphene_type.__dict__.get("_rail_field_names")
+        if names is None:
+            fields = getattr(getattr(graphene_type, "_meta", None), "fields", None) or {}
+            names = {
+                getattr(field, "name", None) or to_camel_case(name): name
+                for name, field in fields.items()
+            }
+            graphene_type._rail_field_names = names
+        return names.get(field_name, field_name)
+
     def _apply_output_permissions(
         self, user: Any, info: Any, root: Any, result: Any
     ) -> Any:
@@ -569,6 +586,7 @@ class FieldPermissionMiddleware(BaseMiddleware):
         model_class = self._resolve_parent_model_class(info, root, result)
         if model_class is None:
             return result
+        field_name = self._model_field_name(info, field_name)
 
         instance = root if isinstance(root, models.Model) else None
         operation = self._resolve_operation_type(info)
