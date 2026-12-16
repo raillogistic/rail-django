@@ -132,24 +132,37 @@ class BaseFilterApplicatorMixin:
 
         return True
 
+    def _get_custom_filter_names(self, model: Optional[Type[models.Model]]) -> set[str]:
+        filtering = getattr(self._get_graphql_meta(model), "filtering", None)
+        return set(getattr(filtering, "custom", None) or {})
+
+    def _build_custom_filter_q(
+        self,
+        name: str,
+        value: Any,
+        model: Type[models.Model],
+        prefix: str,
+        property_context: Optional[Dict[str, Any]],
+    ) -> Q:
+        """Build a Q for a ``@filter`` custom filter nested in AND/OR/NOT or a relation."""
+        queryset = (property_context or {}).get("queryset")
+        if prefix or queryset is None or queryset.model is not model:
+            queryset = model._default_manager.all()
+        queryset = self._get_graphql_meta(model).apply_custom_filter(name, queryset, value)
+        return Q(**{f"{prefix}pk__in": queryset.values("pk")})
+
     def _apply_custom_decorated_filters(
         self,
         queryset: models.QuerySet,
         where_input: Dict[str, Any],
         model: Optional[Type[models.Model]],
     ) -> tuple[models.QuerySet, Dict[str, Any]]:
-        """Apply ``@filter``-decorated custom filters and remove them from *where_input*."""
-        if not model or not where_input:
-            return queryset, where_input
-
-        graphql_meta = self._get_graphql_meta(model)
-        if graphql_meta is None:
-            return queryset, where_input
-
-        custom_names = set(getattr(graphql_meta.filtering, "custom", None) or {})
+        """Apply top-level ``@filter`` custom filters and remove them from *where_input*."""
+        custom_names = self._get_custom_filter_names(model)
         if not custom_names:
             return queryset, where_input
 
+        graphql_meta = self._get_graphql_meta(model)
         remaining: Dict[str, Any] = {}
         for key, value in where_input.items():
             if key in custom_names:
@@ -373,10 +386,15 @@ class BaseFilterApplicatorMixin:
     ) -> Q:
         """Build a Q object from where input dictionary."""
         q = Q()
+        custom_names = self._get_custom_filter_names(model)
         for key, value in where_input.items():
             if value is None:
                 continue
-            if key == "AND" and isinstance(value, list):
+            if key in custom_names:
+                q &= self._build_custom_filter_q(
+                    key, value, model, prefix, property_context
+                )
+            elif key == "AND" and isinstance(value, list):
                 for item in value:
                     q &= self._build_q_from_where(
                         item,

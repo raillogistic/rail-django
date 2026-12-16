@@ -157,6 +157,9 @@ query {
 }
 ```
 
+Custom filters work at any level of `where`: at the top, inside `AND`, `OR` and
+`NOT`, and inside relation filters.
+
 Custom filters appear in the generated filter set and can also be applied with
 `get_custom_filter(...)` or `apply_custom_filter(...)` on the GraphQLMeta helper.
 You can still use `custom={...}` when you want to point at an existing callable

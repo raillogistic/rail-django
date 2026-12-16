@@ -16,6 +16,7 @@ from django.test import TestCase
 from django.test.utils import override_settings
 from django.utils import timezone
 
+from rail_django.core.meta import get_model_graphql_meta
 from rail_django.generators.filters import (
     AggregationFilterInput,
     BooleanFilterInput,
@@ -1358,6 +1359,38 @@ class TestNestedFilterApplicatorNewFeatures(TestCase):
         # Should not raise even with special filters
         result = self.applicator.apply_where_filter(queryset, where_input.copy(), Category)
         self.assertIsNotNone(result)
+
+    def test_custom_filter_applies_at_any_nesting_level(self):
+        """``@filter`` custom filters must narrow inside AND/OR/NOT and relations too."""
+        food = Category.objects.create(name="Food", description="keep")
+        fuel = Category.objects.create(name="Fuel", description="drop")
+        toys = Category.objects.create(name="Toys", description="keep")
+        post = Post.objects.create(title="A", category=food)
+        Post.objects.create(title="B", category=toys)
+
+        def starts_with(queryset, value):
+            return queryset.filter(name__startswith=value)
+
+        scope = {"name_prefix": "F"}
+        keep = {"description": {"eq": "keep"}}
+        cases = [
+            (Category, scope, {food, fuel}),
+            (Category, {"AND": [scope, scope]}, {food, fuel}),
+            (Category, {"AND": [scope, keep]}, {food}),
+            (Category, {"AND": [{"AND": [scope, keep]}], "quick": "o"}, {food}),
+            (Category, {"OR": [scope, {"name": {"eq": "Toys"}}]}, {food, fuel, toys}),
+            (Category, {"OR": [scope, {"name": {"eq": "None"}}]}, {food, fuel}),
+            (Category, {"NOT": scope}, {toys}),
+            (Post, {"category_rel": scope}, {post}),
+        ]
+        custom = get_model_graphql_meta(Category).filtering.custom
+        with patch.dict(custom, {"name_prefix": starts_with}):
+            for model, where, expected in cases:
+                with self.subTest(where=where):
+                    result = self.applicator.apply_where_filter(
+                        model.objects.all(), where, model
+                    )
+                    self.assertEqual(set(result), expected)
 
     @override_settings(
         RAIL_DJANGO_GRAPHQL={
