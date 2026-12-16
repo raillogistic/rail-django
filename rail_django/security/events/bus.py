@@ -3,6 +3,7 @@ import queue
 import threading
 from typing import List, Optional
 from django.conf import settings
+from django.db import close_old_connections
 from .types import SecurityEvent
 from .sinks.base import EventSink
 
@@ -71,7 +72,12 @@ class EventBus:
         while self._running:
             try:
                 event = self._queue.get(timeout=1.0)
-                self._dispatch(event)
+                # No request cycle here, so drop dead or expired connections ourselves.
+                close_old_connections()
+                try:
+                    self._dispatch(event)
+                finally:
+                    close_old_connections()
             except queue.Empty:
                 continue
             except Exception as e:

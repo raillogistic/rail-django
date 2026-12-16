@@ -1,3 +1,5 @@
+import time
+
 import pytest
 from django.test import override_settings
 from unittest.mock import Mock, patch
@@ -62,6 +64,31 @@ class TestEventBus:
         bus.emit(event)  # Should not raise
 
         assert len(working_sink.events) == 1
+
+    def test_worker_refreshes_connections_around_each_event(self):
+        calls = []
+        bus = EventBus()
+        sink = Mock(spec=EventSink)
+        sink.write.side_effect = lambda event: calls.append("write")
+        bus.add_sink(sink)
+
+        with patch(
+            "rail_django.security.events.bus.close_old_connections",
+            side_effect=lambda: calls.append("close"),
+        ):
+            bus.start()
+            bus.emit(
+                SecurityEvent(
+                    event_type=EventType.AUTH_LOGIN_SUCCESS,
+                    correlation_id="test-123",
+                )
+            )
+            deadline = time.monotonic() + 5
+            while len(calls) < 3 and time.monotonic() < deadline:
+                time.sleep(0.01)
+            bus.stop()
+
+        assert calls == ["close", "write", "close"]
 
     @override_settings(
         SECURITY_EVENT_ASYNC=False,
