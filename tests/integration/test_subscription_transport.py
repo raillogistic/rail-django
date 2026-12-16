@@ -1,6 +1,7 @@
 """Transport regressions for generated, authorized WebSocket subscriptions."""
 
 import asyncio
+import gc
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -21,10 +22,27 @@ from rail_django.extensions.subscriptions import get_subscription_consumer
 from rail_django.extensions.subscriptions.registry import clear_subscription_registry
 from rail_django.generators.subscriptions import SubscriptionGenerator
 from rail_django.generators.types import TypeGenerator
+from rail_django.security.events import bus as event_bus
 from rail_django.testing import override_rail_settings
 from test_app.models import Category
 
 pytestmark = [pytest.mark.integration, pytest.mark.django_db(transaction=True)]
+
+
+@pytest.fixture(autouse=True)
+def isolated_transport(transactional_db, monkeypatch):
+    """Keep suite-wide background work from disturbing the sockets."""
+    # The audit worker writes on its own connection, which locks shared in-memory SQLite.
+    if event_bus._event_bus is not None:
+        event_bus._event_bus.stop()
+        event_bus._event_bus = None
+    monkeypatch.setattr(
+        event_bus, "_event_bus", event_bus.EventBus(async_processing=False)
+    )
+    # Late in the full suite one full collection outlasts the 1s socket timeout.
+    gc.disable()
+    yield
+    gc.enable()
 
 
 def test_committed_events_rollback_revocation_and_group_cleanup():
