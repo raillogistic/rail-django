@@ -409,20 +409,27 @@ class GraphQLMetaAPIMixin:
 
         Returns:
             Modified queryset
+
+        Raises:
+            GraphQLError: When the configured resolver is missing or fails. Resolvers
+                limit visible rows, so the unfiltered queryset is never a fallback.
         """
-        resolver = self.get_custom_resolver(resolver_name)
+        if not self.has_custom_resolver(resolver_name):
+            return queryset
 
-        if resolver:
-            try:
-                if callable(resolver):
-                    return resolver(queryset, info, **kwargs)
-                logger.warning("Custom resolver '%s' is not callable", resolver_name)
-            except Exception as exc:  # pragma: no cover - defensive logging
-                logger.error(
-                    "Error applying custom resolver '%s': %s", resolver_name, exc
-                )
-
-        return queryset
+        try:
+            return self.get_custom_resolver(resolver_name)(queryset, info, **kwargs)
+        except GraphQLError:
+            raise
+        except Exception as exc:
+            logger.exception(
+                "Error applying custom resolver '%s' on %s",
+                resolver_name,
+                self.model_class.__name__,
+            )
+            raise GraphQLError(
+                f"Unable to determine which {self.model_class.__name__} records are visible."
+            ) from exc
 
     def apply_custom_filter(
         self, filter_name: str, queryset: models.QuerySet, value: Any

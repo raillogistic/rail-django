@@ -164,11 +164,9 @@ class ModelExporterBase:
             queryset, info, queryset.model,
             schema_name=self.schema_name, operation="list",
         )
-        graphql_meta = get_model_graphql_meta(queryset.model)
-        if graphql_meta.has_custom_resolver("list"):
-            # Not apply_custom_resolver: it returns every row when the resolver fails.
-            queryset = graphql_meta.get_custom_resolver("list")(queryset, info)
-        return queryset
+        return get_model_graphql_meta(queryset.model).apply_custom_resolver(
+            "list", queryset, info
+        )
 
     def _visible_or_none(self, value: Any) -> Any:
         """Hide a related row that the requesting user cannot list."""
