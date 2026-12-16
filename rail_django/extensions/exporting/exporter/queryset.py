@@ -295,7 +295,7 @@ class QuerysetMixin:
             ExportError: If filtering or ordering fails.
         """
         try:
-            queryset = self.model.objects.all()
+            queryset = self._scope_queryset(self.model.objects.all())
 
             # Apply GraphQL filters
             if variables:

@@ -186,6 +186,11 @@ def enqueue_export_job(
         "group_by": group_by,
     }
 
+    # Building the queryset resolves request.tenant_id, which the worker cannot do itself.
+    exporter.get_queryset()
+    payload["schema_name"] = exporter.schema_name
+    payload["tenant_id"] = getattr(request, "tenant_id", None)
+
     set_export_job(job_id, job, timeout=expires_seconds)
     set_export_job_payload(job_id, payload, timeout=expires_seconds)
 

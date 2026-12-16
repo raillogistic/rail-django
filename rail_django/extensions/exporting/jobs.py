@@ -13,7 +13,7 @@ from typing import Any, Optional
 from django.utils import timezone
 
 from ..async_jobs import JobCache, build_storage_dir, parse_iso_datetime as parse_iso_datetime_util
-from ..async_jobs import resolve_managed_job_file
+from ..async_jobs import build_job_request, resolve_managed_job_file
 from .config import get_export_settings
 
 logger = logging.getLogger(__name__)
@@ -207,10 +207,14 @@ def run_export_job(job_id: str) -> None:
         )
 
     try:
+        request = build_job_request(job.get("owner_id"))
+        request.tenant_id = payload.get("tenant_id")
         exporter = ModelExporter(
             payload["app_name"],
             payload["model_name"],
             export_settings=export_settings,
+            schema_name=payload.get("schema_name"),
+            request=request,
         )
         parsed_fields = payload.get("parsed_fields") or exporter.validate_fields(
             payload["fields"], export_settings=export_settings

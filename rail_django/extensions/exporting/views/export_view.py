@@ -200,6 +200,7 @@ class ExportView(View):
             exporter = ModelExporter(
                 app_name, model_name,
                 export_settings=export_settings, schema_name=schema_name,
+                request=request,
             )
             permission_response = enforce_model_permissions(
                 request, exporter.model, export_settings

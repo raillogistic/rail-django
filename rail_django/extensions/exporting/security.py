@@ -4,12 +4,15 @@ This module provides security functions for access control, rate limiting,
 and permission checking in the exporting package.
 """
 
+from types import SimpleNamespace
 from typing import Any, Iterable, Optional
 
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.http import JsonResponse
+from graphql import GraphQLError
 
+from ...core.meta import get_model_graphql_meta
 from ...utils.network import get_rate_limit_identifier as _get_rate_limit_identifier
 from ...utils.network import is_trusted_proxy as _is_trusted_proxy
 from ..async_jobs import job_access_allowed as _job_access_allowed
@@ -151,6 +154,13 @@ def check_rate_limit(
     return None
 
 
+def export_resolve_info(request: Any) -> SimpleNamespace:
+    """Stand in for the GraphQL info that model guards and resolvers read."""
+    return SimpleNamespace(
+        context=request, field_name="", field_nodes=[], variable_values={}
+    )
+
+
 def enforce_model_permissions(
     request: Any, model: type, export_settings: dict[str, Any]
 ) -> Optional[JsonResponse]:
@@ -159,6 +169,7 @@ def enforce_model_permissions(
     Validates that:
     - Model is in allowed_models list (if configured)
     - User is authenticated
+    - The model's GraphQL list and export guards allow the user
     - User has required permissions (if configured)
 
     Args:
@@ -179,6 +190,22 @@ def enforce_model_permissions(
     if not user or not getattr(user, "is_authenticated", False):
         return JsonResponse(
             {"error": "Authentication required for export"}, status=401
+        )
+
+    graphql_meta = get_model_graphql_meta(model)
+    # A "*" guard must not refuse the export of a list the user may read.
+    operations = ["list"]
+    if "export" in graphql_meta._operation_guards:
+        operations.append("export")
+    try:
+        for operation in operations:
+            graphql_meta.ensure_operation_access(
+                operation, info=export_resolve_info(request)
+            )
+    except GraphQLError as exc:
+        return JsonResponse(
+            {"error": "Insufficient permissions for export", "detail": exc.message},
+            status=403,
         )
 
     if not export_settings.get("require_model_permissions", True):

@@ -27,7 +27,10 @@ from ..config import (
     get_orderable_fields,
     normalize_filter_value,
 )
+from ....core.meta import get_model_graphql_meta
+from ...multitenancy import apply_tenant_queryset
 from ..exceptions import ExportError
+from ..security import export_resolve_info
 from .formatters import FieldFormatter
 
 # Import GraphQL filter generator
@@ -51,6 +54,7 @@ class ModelExporterBase:
         *,
         export_settings: Optional[dict[str, Any]] = None,
         schema_name: Optional[str] = None,
+        request: Optional[Any] = None,
     ):
         """Initialize the exporter with model information.
 
@@ -59,6 +63,8 @@ class ModelExporterBase:
             model_name: Name of the Django model to export.
             export_settings: Optional export configuration override.
             schema_name: Schema name for multi-schema filter support.
+            request: Request whose user limits the exported rows. Without it the
+                export is trusted server code and sees every row.
 
         Raises:
             ExportError: If the model cannot be found.
@@ -68,6 +74,8 @@ class ModelExporterBase:
         self.export_settings = export_settings or get_export_settings()
         self.schema_name = schema_name or app_name or "default"
         self.model = self._load_model()
+        self.request = request
+        self._visible_pks: dict[type, Optional[set[Any]]] = {}
         self.logger = logging.getLogger(__name__)
 
         # Settings
@@ -146,6 +154,36 @@ class ModelExporterBase:
             raise ExportError(
                 f"Model '{self.model_name}' not found in app '{self.app_name}': {e}"
             )
+
+    def _scope_queryset(self, queryset: models.QuerySet) -> models.QuerySet:
+        """Limit a queryset to the rows the GraphQL ``list`` query shows the user."""
+        if self.request is None:
+            return queryset
+        info = export_resolve_info(self.request)
+        queryset = apply_tenant_queryset(
+            queryset, info, queryset.model,
+            schema_name=self.schema_name, operation="list",
+        )
+        graphql_meta = get_model_graphql_meta(queryset.model)
+        if graphql_meta.has_custom_resolver("list"):
+            # Not apply_custom_resolver: it returns every row when the resolver fails.
+            queryset = graphql_meta.get_custom_resolver("list")(queryset, info)
+        return queryset
+
+    def _visible_or_none(self, value: Any) -> Any:
+        """Hide a related row that the requesting user cannot list."""
+        if self.request is None or not isinstance(value, models.Model):
+            return value
+        model = type(value)
+        if model not in self._visible_pks:
+            rows = model._default_manager.all()
+            scoped = self._scope_queryset(rows)
+            # shortcut: holds every visible key in memory, use scoped prefetches past ~1M rows.
+            self._visible_pks[model] = (
+                None if scoped is rows else set(scoped.values_list("pk", flat=True))
+            )
+        visible = self._visible_pks[model]
+        return value if visible is None or value.pk in visible else None
 
     @staticmethod
     def _to_snake_case(value: str) -> str:
@@ -412,14 +450,16 @@ class ModelExporterBase:
                     # related row and join the values.
                     labels = []
                     for item in value.all():
-                        item_value = item
+                        item_value = self._visible_or_none(item)
                         for item_part in parts[index:]:
                             if item_value is None or (
                                 not self.allow_dunder_access and item_part.startswith("_")
                             ):
                                 item_value = None
                                 break
-                            item_value = getattr(item_value, item_part, None)
+                            item_value = self._visible_or_none(
+                                getattr(item_value, item_part, None)
+                            )
                             if callable(item_value):
                                 item_value = None
                                 break
@@ -455,13 +495,19 @@ class ModelExporterBase:
                             return None
                     else:
                         value = attr
+                value = self._visible_or_none(value)
 
             if hasattr(value, "all"):
                 try:
-                    items = list(value.all())
+                    items = [
+                        item for item in value.all()
+                        if self._visible_or_none(item) is not None
+                    ]
                     value = ", ".join(str(item) for item in items) if items else ""
                 except Exception:
-                    pass
+                    # Formatting the raw manager would list the rows unfiltered.
+                    if self.request is not None:
+                        raise
 
             value = self._formatter.apply_field_formatter(value, resolved_accessor)
             return self._formatter.format_value(value)
