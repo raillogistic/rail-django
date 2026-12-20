@@ -12,8 +12,38 @@ from ...utils.hashing import short_hash
 
 # Cache management
 
-DYNAMIC_SCHEMA_KEYS = ("permissions", "mutations", "templates")
+DYNAMIC_SCHEMA_KEYS = (
+    "fields",
+    "relationships",
+    "filters",
+    "relation_filters",
+    "permissions",
+    "mutations",
+    "templates",
+)
 OVERLAY_CACHE_TIMEOUT_SECONDS = 3600
+_GLOBAL_VERSION_KEY = "metadata_global_version"
+
+
+def _normalize_cache_scope(value: Optional[str], default: str) -> str:
+    cleaned = str(value or "").strip()
+    return short_hash(cleaned, length=8) if cleaned else default
+
+
+def _bump_cache_version(key: str) -> str:
+    now_ms = int(time.time() * 1000)
+    version_int = now_ms
+    current = cache.get(key)
+    if current is not None:
+        try:
+            current_int = int(str(current))
+            if version_int <= current_int:
+                version_int = current_int + 1
+        except (TypeError, ValueError):
+            pass
+    version = str(version_int)
+    cache.set(key, version, timeout=None)
+    return version
 
 
 def _default_filter_config(model: Optional[str] = None) -> dict[str, Any]:
@@ -135,21 +165,30 @@ def _normalize_filter_config_payload(data: dict[str, Any]) -> dict[str, Any]:
 
 def get_model_version(app: str, model: str) -> str:
     """Get the current version token for a model's metadata."""
+    global_version = cache.get(_GLOBAL_VERSION_KEY)
+    if not global_version:
+        global_version = "1"
+        cache.set(_GLOBAL_VERSION_KEY, global_version, timeout=None)
+
     key = f"metadata_version:{app}:{model}"
     version = cache.get(key)
     if not version:
         version = str(int(time.time() * 1000))
         cache.set(key, version, timeout=None)
-    return str(version)
+    return f"{global_version}:{version}"
 
 
 def _get_static_cache_key(
     app: str,
     model: str,
     version: Optional[str] = None,
+    schema_name: str = "default",
+    tenant_id: Optional[str] = None,
 ) -> str:
     resolved_version = version or get_model_version(app, model)
-    return f"metadata_static:{resolved_version}:{app}:{model}"
+    schema_scope = _normalize_cache_scope(schema_name, "default")
+    tenant_scope = _normalize_cache_scope(tenant_id, "global")
+    return f"metadata_static:{resolved_version}:{schema_scope}:{tenant_scope}:{app}:{model}"
 
 
 def _get_overlay_cache_key(
@@ -158,14 +197,21 @@ def _get_overlay_cache_key(
     user_id: Optional[str] = None,
     object_id: Optional[str] = None,
     version: Optional[str] = None,
+    schema_name: str = "default",
+    tenant_id: Optional[str] = None,
 ) -> str:
     """Build cache key for auth-sensitive metadata overlay."""
     resolved_version = version or get_model_version(app, model)
+    schema_scope = _normalize_cache_scope(schema_name, "default")
+    tenant_scope = _normalize_cache_scope(tenant_id, "global")
     audience = "public"
     if user_id:
         audience = short_hash(str(user_id), length=8)
 
-    key = f"metadata_overlay:{resolved_version}:{app}:{model}:aud:{audience}"
+    key = (
+        f"metadata_overlay:{resolved_version}:{schema_scope}:{tenant_scope}:"
+        f"{app}:{model}:aud:{audience}"
+    )
 
     if object_id:
         key = f"{key}:obj:{object_id}"
@@ -174,7 +220,12 @@ def _get_overlay_cache_key(
 
 
 def _get_cache_key(
-    app: str, model: str, user_id: Optional[str] = None, object_id: Optional[str] = None
+    app: str,
+    model: str,
+    user_id: Optional[str] = None,
+    object_id: Optional[str] = None,
+    schema_name: str = "default",
+    tenant_id: Optional[str] = None,
 ) -> str:
     """
     Backward-compatible cache key helper.
@@ -182,7 +233,14 @@ def _get_cache_key(
     Returns the overlay key because permission-sensitive sections are now split out
     from the static model schema cache.
     """
-    return _get_overlay_cache_key(app, model, user_id=user_id, object_id=object_id)
+    return _get_overlay_cache_key(
+        app,
+        model,
+        user_id=user_id,
+        object_id=object_id,
+        schema_name=schema_name,
+        tenant_id=tenant_id,
+    )
 
 
 def _split_schema_payload(
@@ -219,6 +277,10 @@ def _merge_schema_payload(
     if overlay_payload:
         merged.update(overlay_payload)
     else:
+        merged.setdefault("fields", [])
+        merged.setdefault("relationships", [])
+        merged.setdefault("filters", [])
+        merged.setdefault("relation_filters", [])
         merged.setdefault("permissions", _build_denied_permissions())
         merged.setdefault("mutations", [])
         merged.setdefault("templates", [])
@@ -226,7 +288,12 @@ def _merge_schema_payload(
 
 
 def get_cached_schema(
-    app: str, model: str, user_id: Optional[str] = None, object_id: Optional[str] = None
+    app: str,
+    model: str,
+    user_id: Optional[str] = None,
+    object_id: Optional[str] = None,
+    schema_name: str = "default",
+    tenant_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     """Retrieve schema from cache."""
     # In DEBUG mode, we might want to skip cache for faster iteration
@@ -234,7 +301,9 @@ def get_cached_schema(
         return None
 
     version = get_model_version(app, model)
-    static_key = _get_static_cache_key(app, model, version=version)
+    static_key = _get_static_cache_key(
+        app, model, version=version, schema_name=schema_name, tenant_id=tenant_id
+    )
     static_payload = cache.get(static_key)
     if not static_payload:
         return None
@@ -245,11 +314,12 @@ def get_cached_schema(
         user_id=user_id,
         object_id=object_id,
         version=version,
+        schema_name=schema_name,
+        tenant_id=tenant_id,
     )
     overlay_payload = cache.get(overlay_key)
     if overlay_payload is None:
-        # The static part is shared by every user, the overlay (permissions, mutations) is per
-        # user. A missing overlay is a cache miss: never serve placeholder "denied" permissions.
+        # The static part is shared by every user, the overlay is per user/tenant/schema.
         return None
     return _merge_schema_payload(static_payload, overlay_payload)
 
@@ -260,6 +330,8 @@ def set_cached_schema(
     data: dict[str, Any],
     user_id: Optional[str] = None,
     object_id: Optional[str] = None,
+    schema_name: str = "default",
+    tenant_id: Optional[str] = None,
 ) -> None:
     """Store schema in cache."""
     if getattr(settings, "DEBUG", False):
@@ -268,7 +340,9 @@ def set_cached_schema(
     version = get_model_version(app, model)
     static_payload, overlay_payload = _split_schema_payload(data)
 
-    static_key = _get_static_cache_key(app, model, version=version)
+    static_key = _get_static_cache_key(
+        app, model, version=version, schema_name=schema_name, tenant_id=tenant_id
+    )
     cache.set(static_key, static_payload, timeout=OVERLAY_CACHE_TIMEOUT_SECONDS)
 
     overlay_key = _get_overlay_cache_key(
@@ -277,23 +351,18 @@ def set_cached_schema(
         user_id=user_id,
         object_id=object_id,
         version=version,
+        schema_name=schema_name,
+        tenant_id=tenant_id,
     )
     cache.set(overlay_key, overlay_payload, timeout=OVERLAY_CACHE_TIMEOUT_SECONDS)
 
 
 def invalidate_metadata_cache(app: str = None, model: str = None) -> None:
-    """Invalidate metadata v2 cache."""
+    """Invalidate metadata v2 cache (model-specific or global)."""
     if app and model:
-        # Bump version for specific model
-        key = f"metadata_version:{app}:{model}"
-        new_version = str(int(time.time() * 1000))
-        cache.set(key, new_version, timeout=None)
+        _bump_cache_version(f"metadata_version:{app}:{model}")
     else:
-        # For global invalidation, currently we don't have a global prefix.
-        # But we can clear the whole cache if needed, though that's drastic.
-        # Or we could iterate/broadcast if we had a registry of models.
-        # For now, let's just support app/model specific invalidation as that's the primary use case (signals).
-        pass
+        _bump_cache_version(_GLOBAL_VERSION_KEY)
 
 
 # Backward compatibility for imports

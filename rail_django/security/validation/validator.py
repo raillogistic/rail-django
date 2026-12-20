@@ -9,6 +9,7 @@ from enum import Enum
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
+from django.conf import settings as django_settings
 from django.core.exceptions import ValidationError as DjangoValidationError
 from django.core.validators import URLValidator, validate_email
 
@@ -31,6 +32,11 @@ from .utils import (
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _is_password_path(path: Optional[str]) -> bool:
+    """Passwords are hashed, never shown: changing one locks its owner out."""
+    return "password" in (path or "").rsplit(".", 1)[-1].lower()
 
 
 def _is_uploaded_file_like(value: Any) -> bool:
@@ -329,6 +335,8 @@ class InputValidator:
             return value
 
         if isinstance(value, str):
+            if _is_password_path(field_name):
+                return value
             return FieldValidator.validate_string_field(
                 value, max_length=self.settings.max_string_length,
                 field_name=field_name, sanitizer=self.sanitizer,
@@ -348,6 +356,7 @@ class InputValidator:
             return value.value
 
         if _is_uploaded_file_like(value):
+            self._scan_upload(value, issues, path)
             return value
 
         # Handle graphene InputObjectType instances
@@ -382,11 +391,44 @@ class InputValidator:
             ]
 
         if isinstance(value, str):
+            if _is_password_path(path):
+                return value
             result = self.sanitizer.sanitize_string(value, field=path)
             issues.extend(result.issues)
             return result.sanitized_value
 
         return value
+
+    @staticmethod
+    def _scan_upload(
+        file: Any, issues: list[ValidationIssue], path: Optional[str]
+    ) -> None:
+        """Refuse an infected file, or one that could not be checked, when scanning is on."""
+        if not getattr(django_settings, "VIRUS_SCANNING_ENABLED", False):
+            return
+        # A file reaches every validation step of one mutation: scan it once.
+        if getattr(file, "_rail_scanned_clean", False):
+            return
+        from ...extensions.virus_scanner import ThreatDetected, VirusScanner, VirusScanError
+
+        try:
+            VirusScanner(django_settings).scan_uploaded_file(file)
+            file._rail_scanned_clean = True
+        except ThreatDetected:
+            message = "The file contains a threat"
+        except VirusScanError as exc:
+            logger.error("Upload refused, virus scan failed: %s", exc)
+            message = "The file could not be checked for viruses"
+        else:
+            return
+        issues.append(
+            ValidationIssue(
+                field=path,
+                message=message,
+                code="UNSAFE_FILE",
+                severity=ValidationSeverity.CRITICAL,
+            )
+        )
 
     def _register_default_validators(self, *, force: bool = False) -> None:
         """Register default field validators."""

@@ -25,6 +25,15 @@ class AppConfig(AppConfig):
 
         connect_permission_cache_signals()
 
+        try:
+            from rail_django.webhooks.config import webhooks_enabled
+            from rail_django.webhooks.signals import ensure_webhook_signals
+
+            if webhooks_enabled():
+                ensure_webhook_signals()
+        except Exception as exc:
+            logger.debug("Skipped webhook signal wiring: %s", exc)
+
         # Register existing templates for models that might have been loaded early
         try:
             from rail_django.extensions.templating.registry import (

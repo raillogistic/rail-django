@@ -43,7 +43,7 @@ class _Device:
     def verify_token(self, token, **kwargs):
         return False
 
-    def save(self):
+    def save(self, **kwargs):
         return None
 
 

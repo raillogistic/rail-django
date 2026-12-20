@@ -25,8 +25,13 @@ logger = logging.getLogger(__name__)
 class QueryOptimizer:
     """Optimizes Django querysets based on GraphQL query analysis."""
 
-    def __init__(self, config: QueryOptimizationConfig):
+    def __init__(
+        self,
+        config: QueryOptimizationConfig,
+        schema_name: Optional[str] = None,
+    ):
         self.config = config
+        self.schema_name = schema_name or "default"
         self.analyzer = QueryAnalyzer(config)
 
     def optimize_queryset(
@@ -128,7 +133,11 @@ class QueryOptimizer:
                 if lookup not in prefetches:
                     queryset = None
                     if self._is_to_many(current_model, segment):
-                        queryset = scoped_prefetch_queryset(info, related_model)
+                        queryset = scoped_prefetch_queryset(
+                            info,
+                            related_model,
+                            schema_name=self.schema_name,
+                        )
                     prefetches[lookup] = (
                         None if queryset is None else Prefetch(lookup, queryset)
                     )
@@ -246,7 +255,7 @@ class QueryOptimizer:
                 else:
                     related_model = field.related_model
                     prefetch_objects.append(
-                        Prefetch(field_name, queryset=related_model.objects.all())
+                        Prefetch(field_name, queryset=related_model._default_manager.all())
                     )
             except FieldDoesNotExist:
                 prefetch_objects.append(field_name)
@@ -362,7 +371,9 @@ def get_optimizer(schema_name: Optional[str] = None) -> QueryOptimizer:
 
     if schema_name not in _optimizer_by_schema:
         config = _build_optimizer_config(schema_name)
-        _optimizer_by_schema[schema_name] = QueryOptimizer(config)
+        _optimizer_by_schema[schema_name] = QueryOptimizer(
+            config, schema_name=schema_name
+        )
 
     return _optimizer_by_schema[schema_name]
 

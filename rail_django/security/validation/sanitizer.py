@@ -6,12 +6,10 @@ This module provides:
 - GraphQLInputSanitizer for mutation input validation
 """
 
-import html
 import re
 from typing import Any, Optional, TYPE_CHECKING
 
 import bleach
-from django.utils.html import strip_tags
 
 from .types import (
     InputValidationSettings,
@@ -38,7 +36,7 @@ class InputSanitizer:
     This class provides comprehensive string sanitization including:
     - SQL injection pattern detection
     - XSS pattern detection
-    - HTML sanitization or stripping
+    - HTML cleaning when HTML is allowed
     - String length validation and truncation
 
     Example:
@@ -69,6 +67,9 @@ class InputSanitizer:
         max_length: Optional[int] = None,
     ) -> ValidationResult:
         """Sanitize a string value and detect threats.
+
+        Plain text is kept as typed ("Tuyau <DN50>", "l'eau & le gaz"): pages escape it
+        when they show it. Removing or escaping it here would change the stored data.
 
         Args:
             value: The value to sanitize (must be a string).
@@ -137,8 +138,6 @@ class InputSanitizer:
                 attributes=self.settings.allowed_html_attributes,
                 strip=True,
             )
-        else:
-            sanitized_value = html.unescape(html.escape(strip_tags(sanitized_value)))
 
         violations.extend(issue.message for issue in issues)
         severity = highest_severity(issues)
@@ -171,11 +170,20 @@ class InputSanitizer:
         if not self.settings.enable_validation:
             return []
 
-        scan_limit = self.settings.pattern_scan_limit
-        scan_value = (
-            value[:scan_limit] if scan_limit and len(value) > scan_limit else value
-        )
         issues: list[ValidationIssue] = []
+        scan_limit = self.settings.pattern_scan_limit
+        if scan_limit and len(value) > scan_limit:
+            issues.append(
+                ValidationIssue(
+                    field=field,
+                    message=f"Value exceeds security scan limit of {scan_limit} characters",
+                    code="SCAN_LIMIT_EXCEEDED",
+                    severity=ValidationSeverity.LOW,
+                )
+            )
+            scan_value = value[:scan_limit]
+        else:
+            scan_value = value
 
         if self.settings.enable_sql_injection_protection:
             for pattern in self._sql_patterns:

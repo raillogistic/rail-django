@@ -37,8 +37,7 @@ def sanitize_input_data(input_data: dict[str, Any]) -> dict[str, Any]:
 
     def sanitize_value(value):
         if isinstance(value, str):
-            # Handle double quotes by escaping them properly
-            return value.replace('""', '"')
+            return value
         if isinstance(value, dict):
             return {k: sanitize_value(v) for k, v in value.items()}
         if isinstance(value, list):

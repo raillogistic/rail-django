@@ -19,6 +19,8 @@ from ...config_proxy import get_setting
 
 logger = logging.getLogger(__name__)
 
+# Task context is stored and sent to the queue: never put a login token there.
+_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization", "x-csrftoken"}
 _GROUP_NAME_SAFE_RE = re.compile(r"[^0-9A-Za-z_.-]")
 
 
@@ -64,11 +66,28 @@ def _get_context_user(context: Any) -> Any:
     return getattr(context, "user", None)
 
 
+def _get_context_tenant_id(context: Any) -> Any:
+    if context is None:
+        return None
+    if isinstance(context, dict):
+        return context.get("tenant_id")
+    return getattr(context, "tenant_id", None)
+
+
 def _task_access_allowed(context: Any, task: TaskExecution, schema_name: str) -> bool:
     user = _get_context_user(context)
     if user and getattr(user, "is_authenticated", False):
         if getattr(user, "is_superuser", False):
             return True
+        task_tenant = (
+            task.metadata.get("tenant_id")
+            if isinstance(getattr(task, "metadata", None), dict)
+            else None
+        )
+        if task_tenant is not None:
+            ctx_tenant = _get_context_tenant_id(context)
+            if str(ctx_tenant) != str(task_tenant):
+                return False
         return bool(task.owner_id and str(task.owner_id) == str(user.id))
     if _authentication_required(schema_name):
         return False
@@ -78,27 +97,26 @@ def _task_access_allowed(context: Any, task: TaskExecution, schema_name: str) ->
 def _filter_queryset_for_user(
     context: Any, queryset: Any, schema_name: str
 ) -> Any:
+    from django.db.models import Q
+
     user = _get_context_user(context)
     if user and getattr(user, "is_authenticated", False):
         if getattr(user, "is_superuser", False):
             return queryset
-        return queryset.filter(owner_id=str(user.id))
+        filtered = queryset.filter(owner_id=str(user.id))
+        ctx_tenant = _get_context_tenant_id(context)
+        if ctx_tenant is not None:
+            return filtered.filter(
+                Q(metadata__tenant_id=ctx_tenant)
+                | Q(metadata__tenant_id__isnull=True)
+            )
+        return filtered.filter(metadata__tenant_id__isnull=True)
     if _authentication_required(schema_name):
         return queryset.none()
     return queryset.filter(owner_id__isnull=True)
 
 
 def _safe_json_value(value: Any) -> Any:
-    if isinstance(value, str):
-        stripped = value.strip()
-        if stripped.startswith(("{", "[")):
-            try:
-                parsed = json.loads(stripped)
-                if isinstance(parsed, (dict, list)):
-                    return parsed
-            except (TypeError, ValueError):
-                pass
-        return value
     try:
         json.dumps(value)
         return value
@@ -126,7 +144,11 @@ def _snapshot_context(info: Any, schema_name: str, track_progress: bool) -> dict
     headers = {}
     if hasattr(context, "headers"):
         try:
-            headers = dict(getattr(context, "headers") or {})
+            headers = {
+                name: value
+                for name, value in dict(getattr(context, "headers") or {}).items()
+                if name.lower() not in _CREDENTIAL_HEADERS
+            }
         except Exception:
             headers = {}
     return {
@@ -189,17 +211,6 @@ def get_task_subscription_field(schema_name: str) -> Optional[graphene.Field]:
     subscription_class = _get_task_subscription_class()
     if subscription_class is None:
         return None
-    return subscription_class.Field()
+    return subscription_class.as_field({"task_id": graphene.Argument(graphene.ID, required=True)})
 
 
-def _normalize_task_result(task_id: str, *, schema_name: str) -> None:
-    task = TaskExecution.objects.filter(pk=task_id).only("result").first()
-    if not task:
-        return
-    normalized = _safe_json_value(task.result)
-    if normalized is task.result:
-        return
-    task.result = normalized
-    task.updated_at = timezone.now()
-    task.save(update_fields=["result", "updated_at"])
-    _emit_task_update(task_id, schema_name=schema_name)

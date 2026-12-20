@@ -62,17 +62,9 @@ class MiddlewareSettings:
         Returns:
             MiddlewareSettings instance with merged configuration.
         """
-        from rail_django.config.defaults import LIBRARY_DEFAULTS
-        from django.conf import settings as django_settings
+        from rail_django.config_proxy import get_setting
 
-        defaults = LIBRARY_DEFAULTS.get("middleware_settings", {})
-
-        # Allow Django settings to override defaults
-        django_mw_settings = getattr(django_settings, "RAIL_DJANGO_GRAPHQL", {}).get(
-            "middleware_settings", {}
-        )
-
-        merged_settings = {**defaults, **django_mw_settings}
+        merged_settings = get_setting("middleware_settings", {}, schema_name) or {}
 
         # Filter to only include valid fields
         valid_fields = set(cls.__dataclass_fields__.keys())

@@ -456,10 +456,10 @@ class TestPipelineUtils:
     """Tests for pipeline utility functions."""
 
     def test_sanitize_input_data_handles_double_quotes(self):
-        """Test that double quotes are properly escaped."""
+        """Test that consecutive double quotes are preserved verbatim."""
         input_data = {"name": 'Test ""quoted"" value'}
         result = sanitize_input_data(input_data)
-        assert result["name"] == 'Test "quoted" value'
+        assert result["name"] == 'Test ""quoted"" value'
 
     def test_sanitize_input_data_converts_id_to_string(self):
         """Test that ID is converted to string."""
@@ -476,8 +476,8 @@ class TestPipelineUtils:
             "nested": {"value": 'Another ""quote""'},
         }
         result = sanitize_input_data(input_data)
-        assert result["items"][0]["name"] == 'Test "quote"'
-        assert result["nested"]["value"] == 'Another "quote"'
+        assert result["items"][0]["name"] == 'Test ""quote""'
+        assert result["nested"]["value"] == 'Another ""quote""'
 
     def test_normalize_enum_inputs(self):
         """Test that enum values are normalized."""
@@ -762,7 +762,7 @@ class TestPipelineSteps:
 
         result = step.execute(ctx)
 
-        assert result.input_data["name"] == 'Test "value"'
+        assert result.input_data["name"] == 'Test ""value""'
 
     def test_tenant_applicator_can_fail_open(self):
         from rail_django.core.settings import MutationGeneratorSettings

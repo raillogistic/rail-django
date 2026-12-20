@@ -203,24 +203,25 @@ class VerifyMFALoginMutation(graphene.Mutation):
             if not payload:
                 return AuthPayload(ok=False, errors=["Session MFA invalide ou expiree"])
 
-            user_id = payload.get("user_id")
-            User = get_user_model()
-            try:
-                user = User.objects.get(id=user_id)
-            except User.DoesNotExist:
-                return AuthPayload(ok=False, errors=["Utilisateur introuvable"])
-
-            if not user.is_active:
-                return AuthPayload(ok=False, errors=["Compte utilisateur desactive"])
+            user = JWTManager._load_user(payload)
+            if not user:
+                return AuthPayload(
+                    ok=False, errors=["Session MFA invalide ou expiree"]
+                )
 
             # Verify MFA code
             if not mfa_manager.verify_mfa_token(user, code):
+                JWTManager.record_ephemeral_failure(payload)
                 security.auth_failure(
                     request=request,
                     username=user.username,
                     reason="Invalid MFA code",
                 )
                 return AuthPayload(ok=False, errors=["Code de validation invalide"])
+
+            # Ephemeral tokens are strictly single-use
+            if not JWTManager.consume_ephemeral_token(payload):
+                return AuthPayload(ok=False, errors=["Session MFA invalide ou expiree"])
 
             # Generate full access tokens
             token_data = JWTManager.generate_token(user)
@@ -543,9 +544,7 @@ class LogoutMutation(graphene.Mutation):
         """
         Log out the user.
 
-        Note: With JWT, logout is primarily client-side.
-        This mutation clears cookies and can be extended to maintain
-        a token blacklist.
+        Revokes the session's access and refresh tokens and clears the cookies.
 
         Args:
             info: GraphQL resolve info.
@@ -566,7 +565,14 @@ class LogoutMutation(graphene.Mutation):
                     action=f"User {user.username} logged out"
                 )
 
-            # Clear cookies
+            # End the session on the server: deleting cookies does not stop a copy.
+            cookie_name = getattr(settings, "JWT_REFRESH_COOKIE", "refresh_token")
+            refresh_token = request.COOKIES.get(cookie_name)
+            if refresh_token:
+                JWTManager.revoke_token(refresh_token)
+            session_id = (getattr(request, "jwt_payload", None) or {}).get("sid")
+            if session_id:
+                JWTManager.revoke_session(session_id)
             delete_auth_cookies(info.context)
 
             return LogoutMutation(ok=True, errors=[])
@@ -599,10 +605,15 @@ class RevokeSessionMutation(graphene.Mutation):
             )
 
         try:
-            # Revoke the refresh token family
-            store = get_refresh_token_store()
-            refresh_ttl = JWTManager.get_refresh_expiration()
-            store.revoke_family(session_id, refresh_ttl)
+            owner_id = get_refresh_token_store().get_family_owner(session_id)
+            if owner_id is None or (
+                str(owner_id) != str(user.pk)
+                and not getattr(user, "is_superuser", False)
+            ):
+                return RevokeSessionMutation(
+                    ok=False, errors=["Session introuvable ou non autorisee"]
+                )
+            JWTManager.revoke_session(session_id)
 
             return RevokeSessionMutation(ok=True, errors=[])
         except Exception as e:
@@ -633,41 +644,8 @@ class RevokeAllSessionsMutation(graphene.Mutation):
             )
 
         try:
-            # Note: Implementing "revoke all" with JWTs usually requires
-            # a user version/generation counter in the token and database.
-            # For now, we might not have a direct way to revoke ALL families
-            # without tracking them all.
-            # Alternatively, if we tracked user's active families, we could loop them.
-            # Or we bump a 'token_version' on the user model if it exists.
-
-            # Checking if User model has a method to invalidate tokens or similar.
-            # As a fallback, we can rely on the client discarding tokens, but that's not secure.
-            # Ideally, we should update the user's `jwt_secret` or similar if we use one,
-            # but we use a global secret.
-
-            # If we don't have a way to revoke all, we might need to rely on
-            # just logging it or implementing a user-specific invalidation timestamp.
-
-            # For this implementation, let's assume we want to revoke the current one at least,
-            # and maybe warn if we can't revoke others.
-            # But the requirement implies full revocation.
-
-            # Let's check if we can leverage the RefreshTokenStore/Cache.
-            # Without a list of families per user, we can't revoke specific families.
-
-            # Strategy: We can't easily revoke ALL without changing the schema to track families per user.
-            # However, we can revoke the *current* session found in cookies/input.
-
-            # If the user model has a 'jwt_iat_min' or similar, we could update that.
-            # Checking User model... generic AbstractUser doesn't have it.
-
-            # For now, let's revoke the current session provided in the request context (cookies).
-            cookie_name = getattr(settings, "JWT_REFRESH_COOKIE", "refresh_token")
-            refresh_token = info.context.COOKIES.get(cookie_name)
-
-            if refresh_token:
-                JWTManager.revoke_token(refresh_token)
-
+            JWTManager.revoke_all(user)
+            delete_auth_cookies(info.context)
             return RevokeAllSessionsMutation(ok=True, errors=[])
 
         except Exception as e:

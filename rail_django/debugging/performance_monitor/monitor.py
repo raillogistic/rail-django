@@ -7,7 +7,7 @@ import logging
 import statistics
 import threading
 import time
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional
 
@@ -35,21 +35,23 @@ class PerformanceMonitor:
     def __init__(self,
                  enable_memory_tracking: bool = True,
                  enable_cpu_tracking: bool = True,
-                 enable_system_monitoring: bool = True,
+                 enable_system_monitoring: bool = False,
                  metric_retention_hours: int = 24,
-                 alert_callbacks: list[Callable[[PerformanceAlert], None]] = None):
+                 alert_callbacks: list[Callable[[PerformanceAlert], None]] = None,
+                 max_tracked_operations: int = 1000,
+                 max_active_operations: int = 2000):
 
         self.enable_memory_tracking = enable_memory_tracking
         self.enable_cpu_tracking = enable_cpu_tracking
         self.enable_system_monitoring = enable_system_monitoring
         self.metric_retention_hours = metric_retention_hours
         self.alert_callbacks = alert_callbacks or []
+        self.max_tracked_operations = max(1, int(max_tracked_operations))
+        self.max_active_operations = max(1, int(max_active_operations))
 
         # Metric storage
         self._metrics: dict[str, deque] = defaultdict(lambda: deque(maxlen=10000))
-        self._operation_metrics: dict[str, dict[MetricType, deque]] = defaultdict(
-            lambda: defaultdict(lambda: deque(maxlen=1000))
-        )
+        self._operation_metrics: OrderedDict[str, dict[MetricType, deque]] = OrderedDict()
 
         # Performance thresholds
         self._thresholds: dict[MetricType, PerformanceThreshold] = {
@@ -68,7 +70,7 @@ class PerformanceMonitor:
         }
 
         # Tracking state
-        self._active_operations: dict[str, dict[str, Any]] = {}
+        self._active_operations: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.RLock()
 
         # System monitoring
@@ -155,6 +157,8 @@ class PerformanceMonitor:
                 self.logger.warning(f"Failed to capture CPU info: {e}")
 
         with self._lock:
+            if len(self._active_operations) >= self.max_active_operations:
+                self._active_operations.popitem(last=False)
             self._active_operations[operation_id] = operation_data
 
         self.logger.debug(f"Started monitoring operation: {operation_name} ({operation_id})")
@@ -450,8 +454,16 @@ class PerformanceMonitor:
         )
 
         with self._lock:
-            # Store in operation-specific metrics
-            self._operation_metrics[operation][metric_type].append(metric)
+            # Store in operation-specific metrics with bounded LRU cap
+            op_buckets = self._operation_metrics.get(operation)
+            if op_buckets is None:
+                while len(self._operation_metrics) >= self.max_tracked_operations:
+                    self._operation_metrics.popitem(last=False)
+                op_buckets = defaultdict(lambda: deque(maxlen=1000))
+                self._operation_metrics[operation] = op_buckets
+            else:
+                self._operation_metrics.move_to_end(operation)
+            op_buckets[metric_type].append(metric)
 
             # Store in global metrics for system-wide tracking
             if metric_type in [MetricType.MEMORY_USAGE, MetricType.CPU_USAGE]:

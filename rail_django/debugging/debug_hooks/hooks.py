@@ -7,6 +7,7 @@ import logging
 import threading
 import time
 import traceback
+from collections import OrderedDict, deque
 from contextlib import contextmanager
 from datetime import datetime
 from typing import Any, Callable, List, Optional
@@ -28,16 +29,20 @@ class DebugHooks:
                  enable_performance_tracking: bool = True,
                  enable_query_logging: bool = True,
                  enable_error_tracking: bool = True,
-                 max_events_per_session: int = 1000):
+                 max_events_per_session: int = 1000,
+                 max_sessions: int = 500,
+                 max_operations: int = 1000):
         self.debug_level = debug_level
         self.enable_performance_tracking = enable_performance_tracking
         self.enable_query_logging = enable_query_logging
         self.enable_error_tracking = enable_error_tracking
         self.max_events_per_session = max_events_per_session
+        self.max_sessions = max(1, int(max_sessions))
+        self.max_operations = max(1, int(max_operations))
 
         # Event storage
-        self._sessions: dict[str, DebugSession] = {}
-        self._global_events: list[DebugEvent] = []
+        self._sessions: OrderedDict[str, DebugSession] = OrderedDict()
+        self._global_events: deque[DebugEvent] = deque(maxlen=max_events_per_session * 10)
         self._lock = threading.RLock()
 
         # Hook callbacks
@@ -46,7 +51,7 @@ class DebugHooks:
         self._error_hooks: dict[str, list[Callable]] = {}
 
         # Performance tracking
-        self._operation_timings: dict[str, list[float]] = {}
+        self._operation_timings: OrderedDict[str, deque[float]] = OrderedDict()
 
         self.logger = logging.getLogger(__name__)
         self._setup_logging()
@@ -79,6 +84,8 @@ class DebugHooks:
             Created debug session
         """
         with self._lock:
+            while len(self._sessions) >= self.max_sessions:
+                self._sessions.popitem(last=False)
             session = DebugSession(
                 session_id=session_id,
                 start_time=datetime.now(),
@@ -346,7 +353,7 @@ class DebugHooks:
                 events = self._global_events
 
             # Apply filters
-            filtered_events = events
+            filtered_events = list(events)
 
             if event_type:
                 filtered_events = [e for e in filtered_events if e.event_type == event_type]
@@ -411,12 +418,8 @@ class DebugHooks:
                 if len(session.events) > self.max_events_per_session:
                     session.events = session.events[-self.max_events_per_session:]
 
-            # Add to global events
+            # Add to global events (deque maxlen bounds memory automatically)
             self._global_events.append(event)
-
-            # Limit global events
-            if len(self._global_events) > self.max_events_per_session * 10:
-                self._global_events = self._global_events[-self.max_events_per_session * 10:]
 
         # Log to Python logger
         log_level_mapping = {
@@ -446,13 +449,13 @@ class DebugHooks:
         """Track performance metrics for an operation."""
         with self._lock:
             if operation not in self._operation_timings:
-                self._operation_timings[operation] = []
+                while len(self._operation_timings) >= self.max_operations:
+                    self._operation_timings.popitem(last=False)
+                self._operation_timings[operation] = deque(maxlen=1000)
+            else:
+                self._operation_timings.move_to_end(operation)
 
             self._operation_timings[operation].append(duration_ms)
-
-            # Keep only recent timings (last 1000)
-            if len(self._operation_timings[operation]) > 1000:
-                self._operation_timings[operation] = self._operation_timings[operation][-1000:]
 
     def _sanitize_query(self, query: str) -> str:
         """Sanitize GraphQL query for logging (remove sensitive data)."""
@@ -461,20 +464,25 @@ class DebugHooks:
             return query[:1000] + "... (truncated)"
         return query
 
-    def _sanitize_variables(self, variables: dict[str, Any]) -> dict[str, Any]:
-        """Sanitize variables for logging (remove sensitive data)."""
+    def _sanitize_value(self, value: Any, *, key: Optional[str] = None) -> Any:
         sensitive_keys = {'password', 'token', 'secret', 'key', 'auth', 'credential'}
+        if key is not None and any(sensitive in str(key).lower() for sensitive in sensitive_keys):
+            return "[REDACTED]"
+        if isinstance(value, dict):
+            return {k: self._sanitize_value(v, key=str(k)) for k, v in value.items()}
+        if isinstance(value, list):
+            return [self._sanitize_value(item) for item in value]
+        if isinstance(value, tuple):
+            return tuple(self._sanitize_value(item) for item in value)
+        if isinstance(value, str) and len(value) > 100:
+            return value[:100] + "... (truncated)"
+        return value
 
-        sanitized = {}
-        for key, value in variables.items():
-            if any(sensitive in key.lower() for sensitive in sensitive_keys):
-                sanitized[key] = "[REDACTED]"
-            elif isinstance(value, str) and len(value) > 100:
-                sanitized[key] = value[:100] + "... (truncated)"
-            else:
-                sanitized[key] = value
-
-        return sanitized
+    def _sanitize_variables(self, variables: dict[str, Any]) -> dict[str, Any]:
+        """Recursively sanitize nested variable dicts/lists for logging."""
+        if not isinstance(variables, dict):
+            return {}
+        return {k: self._sanitize_value(v, key=str(k)) for k, v in variables.items()}
 
     def _export_json(self, events: list[DebugEvent], session_id: str = None) -> str:
         """Export events as JSON."""

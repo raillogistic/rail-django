@@ -163,7 +163,10 @@ class TestRelationLabels(TestCase):
 
     def test_metadata_forward_relation_uses_left_side_of_split_verbose_name(self):
         extractor = ModelSchemaExtractor()
-        relations = extractor._extract_relationships(LabelOrderItem, user=None)
+        relations = extractor._extract_relationships(
+            LabelOrderItem,
+            user=SimpleNamespace(is_superuser=True, is_authenticated=True, pk=1),
+        )
 
         product_relation = next(
             rel for rel in relations if rel["field_name"] == "product"

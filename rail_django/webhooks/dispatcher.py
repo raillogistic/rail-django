@@ -11,6 +11,8 @@ secrets, SSNs, etc.) even when the user has not configured explicit
 
 from __future__ import annotations
 
+import atexit
+from dataclasses import asdict
 import hashlib
 import hmac
 import json
@@ -22,10 +24,12 @@ import time
 import uuid
 from typing import Any, Dict, Iterable, Optional
 
+from django.conf import settings as django_settings
 from django.core.serializers.json import DjangoJSONEncoder
 from django.utils import timezone
 from django.utils.module_loading import import_string
 
+from ..utils.network import SSRFError, safe_http_request, webhook_url_rules
 from .config import WebhookEndpoint, WebhookSettings, get_webhook_settings, webhooks_enabled
 
 try:
@@ -50,13 +54,24 @@ _PII_FIELD_PATTERNS: re.Pattern = re.compile(
     r"ssn|social_security|national_id|"
     r"credit_card|card_number|cvv|cvc|"
     r"pin|security_code|"
-    r"otp|two_factor|mfa_secret"
+    r"otp|two_factor|mfa_secret|"
+    r"session_key|session_data"
     r")(?:$|_)",
     re.IGNORECASE,
 )
 
 _EXECUTOR = None
 _EXECUTOR_LOCK = threading.Lock()
+_QUEUE_SEMAPHORE: Optional[threading.BoundedSemaphore] = None
+_ATEXIT_REGISTERED = False
+
+
+def _shutdown_executor() -> None:
+    global _EXECUTOR
+    with _EXECUTOR_LOCK:
+        if _EXECUTOR is not None:
+            _EXECUTOR.shutdown(wait=False)
+            _EXECUTOR = None
 
 
 def dispatch_model_event(instance: Any, event: str, update_fields: Optional[Iterable[str]] = None) -> None:
@@ -88,10 +103,16 @@ def _endpoint_allows_model(
     model_label = _get_model_label_lower(instance)
     app_label = _get_app_label(instance)
 
-    allowlist = _get_allowlist(settings.include_models, endpoint.include_models)
-    if allowlist is not None:
-        if not allowlist or not _matches_any(allowlist, model_label, app_label):
+    global_list = [item for item in settings.include_models if item]
+    endpoint_list = [item for item in endpoint.include_models if item]
+    if global_list or endpoint_list:
+        if global_list and not _matches_any(global_list, model_label, app_label):
             return False
+        if endpoint_list and not _matches_any(endpoint_list, model_label, app_label):
+            return False
+    elif type(instance).__module__.startswith(("django.", "rail_django.")):
+        # Sessions, permissions, audit events...: only sent when listed by name.
+        return False
 
     blocklist = _merge_blocklist(settings.exclude_models, endpoint.exclude_models)
     if blocklist and _matches_any(blocklist, model_label, app_label):
@@ -259,7 +280,7 @@ def _enqueue_delivery(
         handler = _resolve_async_handler(settings)
         if handler is not None:
             try:
-                handler(endpoint, payload, settings)
+                handler(asdict(endpoint), payload, asdict(settings))
                 return
             except Exception as exc:
                 logger.warning(
@@ -275,7 +296,18 @@ def _enqueue_delivery(
     if executor is None:
         _deliver_payload(endpoint, payload, settings)
         return
-    executor.submit(_deliver_payload, endpoint, payload, settings)
+    if _QUEUE_SEMAPHORE is not None and not _QUEUE_SEMAPHORE.acquire(blocking=False):
+        logger.warning("Webhook delivery queue saturated; dropping delivery for '%s'", endpoint.name)
+        return
+
+    def _run_with_release() -> None:
+        try:
+            _deliver_payload(endpoint, payload, settings)
+        finally:
+            if _QUEUE_SEMAPHORE is not None:
+                _QUEUE_SEMAPHORE.release()
+
+    executor.submit(_run_with_release)
 
 
 def _resolve_async_handler(settings: WebhookSettings):
@@ -290,7 +322,7 @@ def _resolve_async_handler(settings: WebhookSettings):
 
 
 def _get_executor(settings: WebhookSettings):
-    global _EXECUTOR
+    global _EXECUTOR, _QUEUE_SEMAPHORE, _ATEXIT_REGISTERED
     if _EXECUTOR is not None:
         return _EXECUTOR
     with _EXECUTOR_LOCK:
@@ -299,7 +331,14 @@ def _get_executor(settings: WebhookSettings):
         try:
             from concurrent.futures import ThreadPoolExecutor
 
+            max_queue = max(
+                1, int(getattr(django_settings, "RAIL_DJANGO_WEBHOOK_MAX_QUEUE", 256))
+            )
+            _QUEUE_SEMAPHORE = threading.BoundedSemaphore(max_queue)
             _EXECUTOR = ThreadPoolExecutor(max_workers=settings.max_workers or 1)
+            if not _ATEXIT_REGISTERED:
+                atexit.register(_shutdown_executor)
+                _ATEXIT_REGISTERED = True
         except Exception as exc:
             logger.warning("Failed to start webhook executor: %s", exc)
             _EXECUTOR = None
@@ -323,10 +362,13 @@ def _deliver_payload(
     while attempt < max_attempts:
         attempt += 1
         try:
-            response = requests.post(
+            response = safe_http_request(
+                "POST",
                 endpoint.url,
                 data=payload_json,
                 headers=headers,
+                max_redirects=0,
+                **webhook_url_rules(endpoint.url),
                 timeout=timeout,
             )
             if response.ok:
@@ -341,6 +383,9 @@ def _deliver_payload(
                 endpoint.name,
                 response.status_code,
             )
+            return
+        except SSRFError as exc:
+            logger.warning("Blocked unsafe webhook URL for '%s': %s", endpoint.name, exc)
             return
         except Exception as exc:
             if attempt < max_attempts:

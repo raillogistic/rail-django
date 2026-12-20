@@ -12,7 +12,7 @@ from django.conf import settings
 from django.http import HttpRequest
 
 from rail_django.core.settings import get_test_graphql_endpoint_path
-from rail_django.utils.network import is_trusted_proxy
+from rail_django.utils.network import get_client_ip, get_trusted_proxies
 
 logger = logging.getLogger(__name__)
 
@@ -121,13 +121,7 @@ def _get_request_host(request: HttpRequest) -> str:
 
 def _get_trusted_proxy_addresses() -> list[str]:
     """Return trusted proxy addresses/CIDRs for forwarded-header trust."""
-    raw = getattr(settings, "RAIL_DJANGO_TRUSTED_PROXIES", [])
-    if raw is None:
-        return []
-    if isinstance(raw, (list, tuple, set)):
-        return [str(proxy).strip() for proxy in raw if str(proxy).strip()]
-    value = str(raw).strip()
-    return [value] if value else []
+    return get_trusted_proxies()
 
 
 def _get_request_ip(request: HttpRequest) -> str:
@@ -142,20 +136,14 @@ def _get_request_ip(request: HttpRequest) -> str:
     Returns:
         Client IP address string, or empty string if not available
     """
-    meta = getattr(request, "META", {}) or {}
-    remote_addr = (meta.get("REMOTE_ADDR", "") or "").strip()
-    forwarded_for = (meta.get("HTTP_X_FORWARDED_FOR", "") or "").strip()
-    trusted_proxies = _get_trusted_proxy_addresses()
-    if (
-        remote_addr
-        and forwarded_for
-        and trusted_proxies
-        and is_trusted_proxy(remote_addr, trusted_proxies)
-    ):
-        client_ip = forwarded_for.split(",", 1)[0].strip()
-        if client_ip:
-            return client_ip
-    return remote_addr
+    return (
+        get_client_ip(
+            request,
+            trusted_proxies=_get_trusted_proxy_addresses(),
+            default="",
+        )
+        or ""
+    )
 
 
 def _host_allowed(request: HttpRequest, allowed_hosts: list[str]) -> bool:

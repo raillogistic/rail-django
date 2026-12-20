@@ -572,9 +572,9 @@
                         <label>Sévérité</label>
                         <select id="filterSeverity" onchange="applyFilters()">
                             <option value="">Toutes</option>
-                            <option value="low">Basse</option>
-                            <option value="medium">Moyenne</option>
-                            <option value="high">Haute</option>
+                            <option value="info">Information</option>
+                            <option value="warning">Avertissement</option>
+                            <option value="error">Erreur</option>
                             <option value="critical">Critique</option>
                         </select>
                     </div>
@@ -741,7 +741,7 @@
 
             charts.severity = new Chart(document.getElementById('severityChart'), {
                 type: 'pie',
-                data: { labels: ['Bas', 'Moyen', 'Haut', 'Critique'], datasets: [{ data: [0, 0, 0, 0], backgroundColor: ['#34d399', '#3b82f6', '#fb923c', '#fca5a5'] }] },
+                data: { labels: ['Information', 'Avertissement', 'Erreur', 'Critique'], datasets: [{ data: [0, 0, 0, 0], backgroundColor: ['#34d399', '#3b82f6', '#fb923c', '#fca5a5'] }] },
                 options: chartOptions
             });
 
@@ -828,7 +828,7 @@
                 charts.eventType.update();
             }
             if (data.by_severity) {
-                charts.severity.data.datasets[0].data = [data.by_severity.low||0, data.by_severity.medium||0, data.by_severity.high||0, data.by_severity.critical||0];
+                charts.severity.data.datasets[0].data = [data.by_severity.info||0, data.by_severity.warning||0, data.by_severity.error||0, data.by_severity.critical||0];
                 charts.severity.update();
             }
             if (data.by_success) {
@@ -837,14 +837,17 @@
             }
         }
 
+        const FILTER_PARAMS = {
+            filterEventType: 'event_type', filterSeverity: 'severity', filterSuccess: 'success',
+            filterHours: 'hours', filterUsername: 'username', filterIP: 'client_ip'
+        };
+
         async function loadEvents() {
             const params = new URLSearchParams({ page: currentPage, page_size: pageSize });
             ['filterEventType', 'filterSeverity', 'filterSuccess', 'filterHours', 'filterUsername', 'filterIP'].forEach(id => {
                 const val = document.getElementById(id)?.value;
                 if (val) {
-                    let key = id.replace('filter', '').toLowerCase();
-                    if (key === 'success') key = 'outcome';
-                    params.set(key, key === 'outcome' ? (val === 'true' ? 'success' : 'failure') : val);
+                    params.set(FILTER_PARAMS[id], val);
                 }
             });
 
@@ -861,12 +864,12 @@
             tbody.innerHTML = events.map(e => `
                 <tr>
                     <td style="font-family: var(--font-mono); font-size: 11px;">${new Date(e.timestamp).toLocaleString()}</td>
-                    <td><span class="event-type-badge">${(e.event_type||'').split('.').pop()}</span></td>
-                    <td><span class="severity-badge ${e.severity}">${e.severity}</span></td>
-                    <td>${e.username || '-'}</td>
-                    <td style="font-family: var(--font-mono);">${e.client_ip || '-'}</td>
-                    <td><span class="success-indicator ${e.outcome === 'success'}"></span> ${e.outcome}</td>
-                    <td><button class="btn" style="padding: 5px 10px;" onclick="viewEventDetail(${e.id})">VOIR</button></td>
+                    <td><span class="event-type-badge">${escapeHtml((e.event_type||'').split('.').pop())}</span></td>
+                    <td><span class="severity-badge ${escapeHtml(e.severity)}">${escapeHtml(e.severity)}</span></td>
+                    <td>${escapeHtml(e.username || '-')}</td>
+                    <td style="font-family: var(--font-mono);">${escapeHtml(e.client_ip || '-')}</td>
+                    <td><span class="success-indicator ${e.outcome === 'success'}"></span> ${escapeHtml(e.outcome)}</td>
+                    <td><button class="btn" style="padding: 5px 10px;" onclick="viewEventDetail(${Number(e.id)})">VOIR</button></td>
                 </tr>
             `).join('');
         }
@@ -877,8 +880,8 @@
                 <div style="padding: 15px; border: 2px solid #000; background: #fff; display: flex; gap: 15px; align-items: center;">
                     <div style="width: 12px; height: 12px; border: 2px solid #000; background: ${e.severity === 'critical' ? 'var(--accent-red)' : 'var(--accent-mint)'}"></div>
                     <div style="flex: 1;">
-                        <div style="font-weight: 900; font-size: 13px;">${(e.event_type||'').toUpperCase()}</div>
-                        <div style="font-size: 12px; opacity: 0.7;">${e.username || 'Anonyme'} @ ${e.client_ip}</div>
+                        <div style="font-weight: 900; font-size: 13px;">${escapeHtml((e.event_type||'').toUpperCase())}</div>
+                        <div style="font-size: 12px; opacity: 0.7;">${escapeHtml(e.username || 'Anonyme')} @ ${escapeHtml(e.client_ip)}</div>
                     </div>
                     <div style="font-size: 11px; font-weight: 800; opacity: 0.5;">${new Date(e.timestamp).toLocaleTimeString()}</div>
                 </div>
@@ -893,8 +896,8 @@
             const updateList = (id, items, label) => {
                 document.getElementById(id).innerHTML = (items||[]).slice(0, 5).map(i => `
                     <div style="display: flex; justify-content: space-between; padding: 10px; background: #f0f0f0; border: 2px solid #000;">
-                        <span style="font-family: var(--font-mono); font-weight: 800;">${i.client_ip || i.username}</span>
-                        <span style="background: #000; color: #fff; padding: 2px 6px; font-size: 10px;">${i.attempts || i.count} ${label}</span>
+                        <span style="font-family: var(--font-mono); font-weight: 800;">${escapeHtml(i.client_ip || i.username)}</span>
+                        <span style="background: #000; color: #fff; padding: 2px 6px; font-size: 10px;">${escapeHtml(i.attempts || i.count)} ${label}</span>
                     </div>
                 `).join('') || '<div style="opacity:0.5; padding: 10px;">Aucune menace détectée.</div>';
             };
@@ -912,14 +915,14 @@
             const e = data.event;
             document.getElementById('eventModalContent').innerHTML = `
                 <div class="detail-grid">
-                    <div class="detail-item"><div class="detail-label">ID Événement</div><div class="detail-value">${e.id}</div></div>
-                    <div class="detail-item"><div class="detail-label">Type</div><div class="detail-value">${e.event_type}</div></div>
-                    <div class="detail-item"><div class="detail-label">Sévérité</div><div class="detail-value">${e.severity}</div></div>
-                    <div class="detail-item"><div class="detail-label">Utilisateur</div><div class="detail-value">${e.username} (${e.user_id})</div></div>
-                    <div class="detail-item full-width"><div class="detail-label">IP Client / User Agent</div><div class="detail-value mono">${e.client_ip} <br> ${e.user_agent}</div></div>
-                    <div class="detail-item full-width"><div class="detail-label">Détails de la requête</div><div class="detail-value mono">${e.request_method} ${e.request_path}</div></div>
-                    ${e.error_message ? `<div class="detail-item full-width" style="background: #fee2e2;"><div class="detail-label">Message d'erreur</div><div class="detail-value" style="color: #ef4444;">${e.error_message}</div></div>` : ''}
-                    <div class="detail-item full-width"><div class="detail-label">Contexte (JSON)</div><div class="detail-value mono">${JSON.stringify(e.context || {}, null, 2)}</div></div>
+                    <div class="detail-item"><div class="detail-label">ID Événement</div><div class="detail-value">${escapeHtml(e.id)}</div></div>
+                    <div class="detail-item"><div class="detail-label">Type</div><div class="detail-value">${escapeHtml(e.event_type)}</div></div>
+                    <div class="detail-item"><div class="detail-label">Sévérité</div><div class="detail-value">${escapeHtml(e.severity)}</div></div>
+                    <div class="detail-item"><div class="detail-label">Utilisateur</div><div class="detail-value">${escapeHtml(e.username)} (${escapeHtml(e.user_id)})</div></div>
+                    <div class="detail-item full-width"><div class="detail-label">IP Client / User Agent</div><div class="detail-value mono">${escapeHtml(e.client_ip)} <br> ${escapeHtml(e.user_agent)}</div></div>
+                    <div class="detail-item full-width"><div class="detail-label">Détails de la requête</div><div class="detail-value mono">${escapeHtml(e.request_method)} ${escapeHtml(e.request_path)}</div></div>
+                    ${e.error_message ? `<div class="detail-item full-width" style="background: #fee2e2;"><div class="detail-label">Message d'erreur</div><div class="detail-value" style="color: #ef4444;">${escapeHtml(e.error_message)}</div></div>` : ''}
+                    <div class="detail-item full-width"><div class="detail-label">Contexte (JSON)</div><div class="detail-value mono">${escapeHtml(JSON.stringify(e.additional_data || {}, null, 2))}</div></div>
                 </div>
             `;
             document.getElementById('eventModal').classList.add('active');

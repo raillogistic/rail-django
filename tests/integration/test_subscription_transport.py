@@ -55,7 +55,9 @@ def test_committed_events_rollback_revocation_and_group_cleanup():
         "security_settings": {"enable_abac": False},
     }
     with override_settings(
-        CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}}
+        CHANNEL_LAYERS={"default": {"BACKEND": "channels.layers.InMemoryChannelLayer"}},
+        # Reload the user on every event; the default keeps it 5 s.
+        GRAPHQL_SUBSCRIPTION_USER_CACHE_TTL=0,
     ):
         with override_rail_settings(schema_settings={"transport": settings}):
             generator = SubscriptionGenerator(

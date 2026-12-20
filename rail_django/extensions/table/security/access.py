@@ -123,7 +123,7 @@ def _graphql_guard_allows_table_read(
     try:
         state = describe(operation, user=user, instance=instance)
     except Exception:
-        return None
+        return False
 
     if not isinstance(state, dict) or not state.get("guarded"):
         return None

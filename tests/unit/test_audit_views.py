@@ -288,6 +288,7 @@ class TestAuditStatsView:
         mock_queryset.order_by.return_value = mock_queryset
         mock_queryset.values_list.return_value = [("login_success", 5)]
         mock_queryset.count.return_value = 10
+        mock_queryset.aggregate.return_value = {"successful": 7, "failed": 3}
         mock_queryset.__iter__ = MagicMock(return_value=iter([]))
 
         mock_model = MagicMock()
@@ -443,12 +444,13 @@ class TestGetAuditUrls:
         """Test that get_audit_urls returns valid URL patterns."""
         urls = get_audit_urls()
 
-        assert len(urls) == 8
+        assert len(urls) == 9
 
         url_names = [url.name for url in urls]
         assert "audit_dashboard" in url_names
         assert "audit_api" in url_names
         assert "audit_stats" in url_names
+        assert "audit_export" in url_names
         assert "audit_security_report" in url_names
         assert "audit_event_detail" in url_names
         assert "audit_event_types" in url_names

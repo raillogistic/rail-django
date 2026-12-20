@@ -52,7 +52,10 @@ class CSVExportMixin:
             )
 
         # Write headers
-        headers = [parsed_field["title"] for parsed_field in parsed_fields]
+        headers = [
+            self._formatter.sanitize_formula_value(str(parsed_field["title"]))
+            for parsed_field in parsed_fields
+        ]
         writer.writerow(headers)
 
         # Write data rows
@@ -76,6 +79,7 @@ class CSVExportMixin:
             row = []
             for parsed_field in parsed_fields:
                 accessor = parsed_field["accessor"]
+                # Escaped by the formatter, as the sanitize_formulas setting says.
                 value = self.get_field_value(instance, accessor)
                 row.append(value)
             writer.writerow(row)

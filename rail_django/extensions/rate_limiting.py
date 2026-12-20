@@ -104,10 +104,13 @@ def rate_limit_middleware(next_fn, root, info, **kwargs):
             raise GraphQLError("Rate limit exceeded. Please retry later.")
 
         field_name = getattr(info, "field_name", "") or ""
-        if field_name.lower() == "login":
+        if field_name.replace("_", "").lower() in {"login", "verifymfalogin"}:
             login_result = limiter.check("graphql_login", request=info.context)
             if not login_result.allowed:
-                raise GraphQLError("Rate limit exceeded. Please retry later.")
+                raise GraphQLError(
+                    "Rate limit exceeded. Please retry later.",
+                    extensions={"code": "RATE_LIMITED"},
+                )
 
         return next_fn(root, info, **kwargs)
     except GraphQLError:
@@ -183,7 +186,7 @@ class SecurityQuery(graphene.ObjectType):
     )
 
     @staticmethod
-    def resolve_rate_limiting(info):
+    def resolve_rate_limiting(root, info):
         """
         Purpose: Resolver that returns current rate limiting configuration
         Args:

@@ -247,6 +247,41 @@ class TestExporting(TestCase):
         with self.assertRaises(ExportError):
             exporter.validate_group_by("emailClient")
 
+    def test_export_to_excel_keeps_formula_like_text_without_apostrophe(self):
+        if not EXCEL_AVAILABLE:
+            self.skipTest("openpyxl not available")
+
+        import openpyxl
+
+        self.customer_safe.telephone_client = "+213 555"
+        self.customer_safe.save()
+        exporter = ModelExporter(
+            "tests",
+            "TestCustomer",
+            export_settings=self._settings(["nom_client", "telephone_client"]),
+        )
+        payload = exporter.export_to_excel(
+            ["nom_client", "telephone_client"], ordering=["nom_client"]
+        )
+        sheet = openpyxl.load_workbook(io.BytesIO(payload)).active
+        cells = [cell for row in sheet.iter_rows(min_row=2) for cell in row[1:]]
+        values = {cell.value for cell in cells}
+        self.assertIn("=SUM(1,1)", values)
+        self.assertIn("+213 555", values)
+        self.assertTrue(all(cell.data_type != "f" for cell in cells))
+        # The CSV export of the same exporter still escapes.
+        self.assertIn("'=SUM(1,1)", exporter.export_to_csv(["nom_client"]))
+
+    def test_export_to_csv_obeys_sanitize_formulas_setting(self):
+        exporter = ModelExporter(
+            "tests",
+            "TestCustomer",
+            export_settings=self._settings(["nom_client"], sanitize_formulas=False),
+        )
+        csv_data = exporter.export_to_csv(["nom_client"], ordering=["nom_client"])
+        self.assertIn("=SUM(1,1)", csv_data)
+        self.assertNotIn("'=SUM(1,1)", csv_data)
+
     def test_export_to_excel_with_group_by_returns_valid_workbook(self):
         if not EXCEL_AVAILABLE:
             self.skipTest("openpyxl not available")
@@ -261,6 +296,7 @@ class TestExporting(TestCase):
         payload = exporter.export_to_excel(
             ["nom_client", "est_actif"],
             ordering=["nom_client"],
+            max_rows=10,  # the row limit slices the queryset before grouping
             group_by="estActif",
         )
         workbook = openpyxl.load_workbook(io.BytesIO(payload))

@@ -9,8 +9,8 @@ import logging
 from functools import wraps
 from typing import Any, Callable, Dict, Optional
 
-from django.contrib.auth import get_user_model
 from django.http import HttpRequest, JsonResponse
+from django.middleware.csrf import CsrfViewMiddleware
 from django.views.decorators.csrf import csrf_exempt
 
 from .jwt import JWTManager
@@ -66,35 +66,13 @@ def jwt_required(view_func: Callable) -> Callable:
             }, status=401)
 
         # Verify JWT token
-        payload = JWTManager.verify_token(token, expected_type="access")
-        if not payload:
+        session = JWTManager.authenticate(token)
+        if not session:
             return JsonResponse({
                 'error': 'Invalid or expired token',
                 'message': 'JWT token validation failed'
             }, status=401)
-
-        # Get user from token payload
-        user_id = payload.get('user_id')
-        if not user_id:
-            return JsonResponse({
-                'error': 'Invalid token payload',
-                'message': 'User ID not found in token'
-            }, status=401)
-
-        # Validate user exists and is active
-        User = get_user_model()
-        try:
-            user = User.objects.get(id=user_id)
-            if not user.is_active:
-                return JsonResponse({
-                    'error': 'Account disabled',
-                    'message': 'User account is not active'
-                }, status=401)
-        except User.DoesNotExist:
-            return JsonResponse({
-                'error': 'User not found',
-                'message': 'User associated with token does not exist'
-            }, status=401)
+        user, payload = session
 
         # Inject user into request
         request.user = user
@@ -138,28 +116,29 @@ def jwt_optional(view_func: Callable) -> Callable:
     @csrf_exempt
     def wrapper(request: HttpRequest, *args, **kwargs):
         # Extract token from Authorization header
-        auth_header = request.META.get('HTTP_AUTHORIZATION', '')
+        auth_header = request.META.get("HTTP_AUTHORIZATION", "")
+        header_lower = auth_header.strip().lower()
+        authenticated_via_header = False
 
-        if auth_header and (auth_header.startswith('Bearer ') or auth_header.startswith('Token ')):
+        if header_lower.startswith("bearer ") or header_lower.startswith("token "):
             try:
-                token = auth_header.split(' ')[1]
-                payload = JWTManager.verify_token(token, expected_type="access")
-
-                if payload:
-                    user_id = payload.get('user_id')
-                    if user_id:
-                        User = get_user_model()
-                        try:
-                            user = User.objects.get(id=user_id)
-                            if user.is_active:
-                                request.user = user
-                                request.jwt_payload = payload
-                                logger.info(
-                                    f"Optional JWT authentication successful for user {user.username}")
-                        except User.DoesNotExist:
-                            pass
+                token = auth_header.strip().split(None, 1)[1]
+                session = JWTManager.authenticate(token)
+                if session:
+                    request.user, request.jwt_payload = session
+                    authenticated_via_header = True
+                    logger.info(
+                        f"Optional JWT authentication successful for user {request.user.username}"
+                    )
             except (IndexError, Exception) as e:
                 logger.warning(f"Optional JWT authentication failed: {e}")
+
+        if not authenticated_via_header:
+            csrf_response = CsrfViewMiddleware(lambda req: None).process_view(
+                request, view_func, args, kwargs
+            )
+            if csrf_response is not None:
+                return csrf_response
 
         # Call the original view (with or without authenticated user)
         return view_func(request, *args, **kwargs)
@@ -187,27 +166,10 @@ def get_user_from_jwt(request: HttpRequest) -> Optional[dict[str, Any]]:
 
     try:
         token = auth_header.split(' ')[1]
-        payload = JWTManager.verify_token(token, expected_type="access")
+        session = JWTManager.authenticate(token)
+        return {'user': session[0], 'payload': session[1]} if session else None
 
-        if not payload:
-            return None
-
-        user_id = payload.get('user_id')
-        if not user_id:
-            return None
-
-        User = get_user_model()
-        user = User.objects.get(id=user_id)
-
-        if not user.is_active:
-            return None
-
-        return {
-            'user': user,
-            'payload': payload
-        }
-
-    except (IndexError, User.DoesNotExist, Exception):
+    except Exception:
         return None
 
 

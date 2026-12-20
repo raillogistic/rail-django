@@ -9,7 +9,9 @@ The legacy import path ``rail_django.core.exceptions`` is preserved as a
 backward-compatible re-export facade that delegates to this module.
 """
 
+import builtins
 import logging
+import traceback
 from enum import Enum
 from typing import Any, Dict, List, Optional, Union
 
@@ -18,6 +20,8 @@ from django.core.exceptions import ObjectDoesNotExist
 from django.core.exceptions import PermissionDenied as DjangoPermissionDenied
 from django.core.exceptions import ValidationError as DjangoValidationError
 from graphql import GraphQLError
+
+from ..config_proxy import get_setting
 
 logger = logging.getLogger(__name__)
 
@@ -122,6 +126,55 @@ class GraphQLAutoError(GraphQLError):
                 "original_error": str(original_error),
                 "error_type": type(original_error).__name__,
             }
+
+
+# Exceptions whose message is written for the person using the API.
+_PUBLIC_ERRORS = (
+    GraphQLError,
+    DjangoValidationError,
+    DjangoPermissionDenied,
+    ObjectDoesNotExist,
+    ValueError,
+    builtins.PermissionError,
+)
+
+
+def format_graphql_error(
+    error: Exception, schema_name: Optional[str] = None
+) -> dict[str, Any]:
+    """
+    Build the error sent to the client.
+
+    An unexpected failure (database, network, bug) can name servers, accounts or files:
+    its text goes to the log only, unless ``error_handling`` or ``DEBUG`` asks for it.
+    """
+    if not isinstance(error, GraphQLError):
+        error = GraphQLError(str(error), original_error=error)
+    formatted = dict(error.formatted)
+    cause = error.original_error
+    while isinstance(cause, GraphQLError) and cause.original_error is not None:
+        cause = cause.original_error
+    if cause is None:
+        return formatted
+
+    def option(name: str, default: bool) -> bool:
+        return bool(get_setting(f"error_handling.{name}", default, schema_name))
+
+    is_public = (
+        isinstance(cause, _PUBLIC_ERRORS)
+        or type(cause).__module__.startswith("rail_django.")
+    ) and getattr(cause, "errno", None) is None
+    detailed = settings.DEBUG or option("enable_detailed_errors", False)
+    if not is_public and not detailed and option("mask_internal_errors", True):
+        logger.error("Masked GraphQL error at %s", error.path, exc_info=cause)
+        formatted["message"] = "Internal server error"
+        formatted["extensions"] = {"code": "INTERNAL_ERROR"}
+    if option("include_stack_trace", False):
+        formatted["extensions"] = {
+            **(formatted.get("extensions") or {}),
+            "stacktrace": traceback.format_exception(cause),
+        }
+    return formatted
 
 
 class ValidationError(GraphQLAutoError):

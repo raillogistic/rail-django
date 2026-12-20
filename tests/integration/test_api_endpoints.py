@@ -188,15 +188,8 @@ class TestAPIEndpointsIntegration(TestCase):
 
         # Test POST avec une requête simple
         query = {
-            "query": """
-            query {
-                __schema {
-                    types {
-                        name
-                    }
-                }
-            }
-            """
+            # Every Apollo query holds __typename: it must not count as introspection.
+            "query": "query { __typename }"
         }
 
         response = self.django_client.post(
@@ -511,15 +504,7 @@ class TestAPIEndpointsIntegration(TestCase):
 
     def test_content_type_handling(self):
         """Test la gestion des types de contenu."""
-        query = """
-        query {
-            __schema {
-                queryType {
-                    name
-                }
-            }
-        }
-        """
+        query = "query { __typename }"
 
         # Test avec application/json
         response = self.django_client.post(

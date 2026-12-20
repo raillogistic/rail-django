@@ -8,10 +8,11 @@ with validation and relationship management.
 import uuid
 from typing import Any, Optional
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, models
 
 import graphene
+from ..pipeline.utils import normalize_enum_inputs
 from .operations import RelationOperationProcessor
 
 class NestedUpdateMixin:
@@ -49,12 +50,17 @@ class NestedUpdateMixin:
             self._enforce_tenant_access(instance, info, model, operation="update")
 
             processed_input = self.process_relation_input(input_data)
+            processed_input = normalize_enum_inputs(processed_input, model)
+            if getattr(self, "input_validator", None) is not None:
+                processed_input = self.input_validator.validate_and_sanitize(
+                    model.__name__, processed_input
+                )
             processed_input = self._apply_tenant_input(
                 processed_input, info, model, operation="update"
             )
 
             regular_fields, nested_fields, m2m_fields, reverse_fields = (
-                self._categorize_update_fields(model, processed_input)
+                self._categorize_update_fields(model, processed_input, info=info)
             )
 
             # Update regular fields
@@ -82,43 +88,20 @@ class NestedUpdateMixin:
 
             return instance
 
-        except ValidationError:
+        except (ValidationError, PermissionDenied):
             raise
         except IntegrityError as e:
             self._handle_integrity_error(model, e, operation="update")
-        except Exception as e:
-            raise ValidationError(f"Failed to update {model.__name__}: {str(e)}")
 
     def _categorize_update_fields(
-        self, model: type[models.Model], processed_input: dict[str, Any]
+        self,
+        model: type[models.Model],
+        processed_input: dict[str, Any],
+        *,
+        info: Optional[graphene.ResolveInfo] = None,
     ) -> tuple[dict, dict, dict, dict]:
         """Categorize input fields into regular, nested, m2m, and reverse fields."""
-        regular_fields, nested_fields, m2m_fields, reverse_fields = {}, {}, {}, {}
-        reverse_relations = self._get_reverse_relations(model)
-
-        for field_name, value in processed_input.items():
-            if field_name == "id":
-                continue
-            if field_name in reverse_relations:
-                reverse_fields[field_name] = (reverse_relations[field_name], value)
-                continue
-            if not hasattr(model, field_name):
-                continue
-
-            try:
-                field = model._meta.get_field(field_name)
-            except Exception:
-                regular_fields[field_name] = value
-                continue
-
-            if isinstance(field, (models.ForeignKey, models.OneToOneField)):
-                nested_fields[field_name] = (field, value)
-            elif isinstance(field, models.ManyToManyField):
-                m2m_fields[field_name] = (field, value)
-            else:
-                regular_fields[field_name] = value
-
-        return regular_fields, nested_fields, m2m_fields, reverse_fields
+        return self._categorize_input_fields(model, processed_input, info=info)
 
     def _handle_update_foreign_keys(
         self, model: type[models.Model], instance: models.Model,
@@ -134,7 +117,9 @@ class NestedUpdateMixin:
                 continue
 
             if "connect" in value:
-                self._assert_relation_operation_allowed(model, field_name, "connect")
+                self._assert_relation_operation_allowed(
+                    model, field_name, "connect", info=info
+                )
                 pk_val = self._coerce_pk(value["connect"])
                 if pk_val in (None, ""):
                     continue
@@ -152,13 +137,17 @@ class NestedUpdateMixin:
                         field_name: f"{field.related_model.__name__} with id '{pk_val}' does not exist."
                     })
             elif "create" in value:
-                self._assert_relation_operation_allowed(model, field_name, "create")
+                self._assert_relation_operation_allowed(
+                    model, field_name, "create", info=info
+                )
                 new_inst = self.handle_nested_create(
                     field.related_model, value["create"], info=info
                 )
                 setattr(instance, field_name, new_inst)
             elif "update" in value:
-                self._assert_relation_operation_allowed(model, field_name, "update")
+                self._assert_relation_operation_allowed(
+                    model, field_name, "update", info=info
+                )
                 # Update existing linked object (if ID provided) OR update currently linked?
                 update_data = value["update"]
                 if "id" in update_data:
@@ -166,6 +155,10 @@ class NestedUpdateMixin:
                     related = self._get_tenant_queryset(
                         field.related_model, info, operation="retrieve"
                     ).get(pk=pk)
+                    if getattr(instance, field.attname, None) != related.pk:
+                        raise PermissionDenied(
+                            f"{field.related_model.__name__} '{related.pk}' is not attached to '{field_name}'."
+                        )
                     updated = self.handle_nested_update(
                         field.related_model, update_data, related, info=info
                     )
@@ -178,12 +171,14 @@ class NestedUpdateMixin:
                         )
             elif "disconnect" in value:
                 self._assert_relation_operation_allowed(
-                    model, field_name, "disconnect"
+                    model, field_name, "disconnect", info=info
                 )
                 # Boolean true? or ID? If boolean true, disconnect current.
                 setattr(instance, field_name, None)
             elif "set" in value:
-                self._assert_relation_operation_allowed(model, field_name, "set")
+                self._assert_relation_operation_allowed(
+                    model, field_name, "set", info=info
+                )
                 set_value = self._coerce_pk(value.get("set"))
                 if set_value in (None, ""):
                     setattr(instance, field_name, None)

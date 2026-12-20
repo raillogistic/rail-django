@@ -13,6 +13,8 @@ def test_reporting_imports_with_framework_settings_even_without_optional_aggrega
     repo_root = Path(__file__).resolve().parents[2]
     env = os.environ.copy()
     env["DJANGO_SETTINGS_MODULE"] = "rail_django.config.framework_settings"
+    # Without DEBUG these settings demand a real secret key (production check).
+    env["DJANGO_DEBUG"] = "True"
 
     command = [
         sys.executable,

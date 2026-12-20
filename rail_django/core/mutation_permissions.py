@@ -219,9 +219,9 @@ def evaluate_mutation_access(
     """
     Evaluate normalized mutation access metadata.
 
-    Roles and permissions are strict within each category, but any configured
-    category can grant access. That lets a mutation authorize through RBAC,
-    Django permissions, or a custom resolver.
+    Roles, permissions, and resolvers follow ``match`` (default: ``"all"`` when
+    multiple categories are configured; set ``match="any"`` to allow any
+    configured category to authorize access).
     """
     normalized = normalize_mutation_access(existing=access)
     required_permissions = list((normalized or {}).get("permissions") or [])

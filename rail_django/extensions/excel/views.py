@@ -34,6 +34,7 @@ from .jobs import (
     _sanitize_filename,
     generate_excel_async,
 )
+from ..templating.access import find_request_instance
 from ...utils.network import get_rate_limit_identifier
 
 # Re-export job views for backward compatibility
@@ -135,6 +136,15 @@ class ExcelTemplateView(View):
         if rate_limit_response:
             return rate_limit_response
 
+        # Role and permission first: 404 is kept for records the user cannot see.
+        denial = authorize_excel_template_access(request, template_def)
+        if denial:
+            self._log_template_event(
+                request, success=False, error_message="Forbidden",
+                template_def=template_def, template_path=template_path, pk=pk,
+            )
+            return denial
+
         instance: Optional[models.Model] = None
         if template_def.model:
             if not pk:
@@ -142,8 +152,14 @@ class ExcelTemplateView(View):
                     {"error": "Missing required parameter 'pk'"}, status=400
                 )
             try:
-                instance = template_def.model.objects.get(pk=pk)
-            except template_def.model.DoesNotExist:
+                instance = find_request_instance(request, template_def.model, pk)
+            except (ValidationError, ValueError, TypeError):
+                self._log_template_event(
+                    request, success=False, error_message="Invalid primary key",
+                    template_def=template_def, template_path=template_path, pk=pk,
+                )
+                return JsonResponse({"error": "Invalid primary key", "pk": pk}, status=400)
+            if instance is None:
                 self._log_template_event(
                     request, success=False, error_message="Instance not found",
                     template_def=template_def, template_path=template_path, pk=pk,
@@ -152,12 +168,6 @@ class ExcelTemplateView(View):
                     {"error": "Instance not found", "model": template_def.model._meta.label, "pk": pk},
                     status=404,
                 )
-            except (ValidationError, ValueError, TypeError):
-                self._log_template_event(
-                    request, success=False, error_message="Invalid primary key",
-                    template_def=template_def, template_path=template_path, pk=pk,
-                )
-                return JsonResponse({"error": "Invalid primary key", "pk": pk}, status=400)
 
         denial = authorize_excel_template_access(request, template_def, instance)
         if denial:
@@ -169,13 +179,23 @@ class ExcelTemplateView(View):
 
         client_data = _extract_client_data(request, template_def)
         setattr(request, "rail_excel_client_data", client_data)
+        user = _resolve_request_user(request)
+        tenant_id = getattr(request, "tenant_id", None) or getattr(
+            user, "tenant_id", None
+        )
 
         if self._parse_async_request(request):
             async_settings = _excel_async()
             if not async_settings.get("enable", False):
                 return JsonResponse({"error": "Async Excel jobs are disabled"}, status=400)
             try:
-                job_payload = generate_excel_async(request=request, template_def=template_def, pk=pk)
+                job_payload = generate_excel_async(
+                    request=request,
+                    template_def=template_def,
+                    pk=pk,
+                    client_data=client_data,
+                    tenant_id=str(tenant_id) if tenant_id is not None else None,
+                )
             except Exception as exc:
                 return JsonResponse(
                     {"error": "Failed to enqueue Excel job", "detail": str(exc) if _excel_expose_errors() else None},
@@ -188,7 +208,12 @@ class ExcelTemplateView(View):
 
         cache_settings = _cache_settings_for_template(template_def)
         cache_key = _build_excel_cache_key(
-            template_def, pk=pk, user=_resolve_request_user(request), cache_settings=cache_settings,
+            template_def,
+            pk=pk,
+            user=user,
+            cache_settings=cache_settings,
+            client_data=client_data,
+            tenant_id=str(tenant_id) if tenant_id is not None else None,
         )
         if cache_key:
             cached_excel = cache.get(cache_key)

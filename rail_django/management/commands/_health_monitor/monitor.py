@@ -2,6 +2,7 @@
 Continuous health monitoring system.
 """
 
+from collections import deque
 import json
 import logging
 import time
@@ -30,8 +31,9 @@ class HealthMonitor:
 
     def __init__(self, config: dict[str, Any] = None):
         self.config = config or self._get_default_config()
-        self.health_history: list[dict[str, Any]] = []
-        self.alert_history: list[dict[str, Any]] = []
+        max_entries = max(1, int(self.config.get("max_history_entries", 1000)))
+        self.health_history: deque[dict[str, Any]] = deque(maxlen=max_entries)
+        self.alert_history: deque[dict[str, Any]] = deque(maxlen=max_entries)
         self.last_alert_times: dict[str, datetime] = {}
 
     def _get_default_config(self) -> dict[str, Any]:
@@ -276,9 +278,13 @@ class HealthMonitor:
                 },
             )
 
-        # Cache hit rate
-        cache_hit_rate = metrics.get("cache_hit_rate", 100)
-        if cache_hit_rate < thresholds["cache_hit_rate"]:
+        # Cache hit rate (only alert when telemetry is actually reported > 0)
+        cache_hit_rate = metrics.get("cache_hit_rate")
+        if (
+            cache_hit_rate is not None
+            and cache_hit_rate > 0
+            and cache_hit_rate < thresholds["cache_hit_rate"]
+        ):
             self._send_alert(
                 "low_cache_hit_rate",
                 {

@@ -27,6 +27,12 @@ from ..utils.cache import (
 from ..config import get_form_settings
 from ..utils.graphql_meta import get_graphql_meta
 from ...metadata.extractor import ModelSchemaExtractor
+from ....generators.related_access import (
+    ensure_list_access,
+    get_visible_instance,
+    scope_to_visible,
+)
+from ....security.field_permissions import is_path_readable
 from ....utils.history_detection import (
     is_historical_records_attribute,
     is_historical_relation_field,
@@ -56,10 +62,34 @@ class FormConfigExtractor(
         object_id: Optional[str] = None,
         mode: str = "CREATE",
         instance: Optional[models.Model] = None,
+        info: Any = None,
+        tenant_id: Optional[str] = None,
     ) -> dict[str, Any]:
-        user_id = str(user.pk) if user and hasattr(user, "pk") else None
+        from types import SimpleNamespace
+
+        user_id = (
+            str(user.pk)
+            if user
+            and getattr(user, "is_authenticated", False)
+            and getattr(user, "pk", None) is not None
+            else None
+        )
+        resolved_tenant_id = (
+            tenant_id
+            or getattr(getattr(info, "context", None), "tenant_id", None)
+            or getattr(user, "tenant_id", None)
+        )
+        if resolved_tenant_id is not None:
+            resolved_tenant_id = str(resolved_tenant_id)
+
         cached = get_cached_config(
-            app_name, model_name, user_id=user_id, object_id=object_id, mode=mode
+            app_name,
+            model_name,
+            user_id=user_id,
+            object_id=object_id,
+            mode=mode,
+            schema_name=self.schema_name,
+            tenant_id=resolved_tenant_id,
         )
         if cached:
             return cached
@@ -72,7 +102,19 @@ class FormConfigExtractor(
         graphql_meta = get_graphql_meta(model)
 
         if instance is None and object_id:
-            instance = self._load_instance(model, object_id=object_id)
+            resolved_info = info or SimpleNamespace(
+                context=SimpleNamespace(
+                    user=user,
+                    schema_name=self.schema_name,
+                    tenant_id=resolved_tenant_id,
+                )
+            )
+            try:
+                instance = get_visible_instance(
+                    resolved_info, model, object_id, self.schema_name
+                )
+            except (GraphQLError, ValueError, TypeError):
+                instance = None
 
         fields = self._extract_fields(
             model,
@@ -200,6 +242,8 @@ class FormConfigExtractor(
             user_id=user_id,
             object_id=object_id,
             mode=mode,
+            schema_name=self.schema_name,
+            tenant_id=resolved_tenant_id,
         )
 
         return config
@@ -264,7 +308,16 @@ class FormConfigExtractor(
         nested_fields: Optional[list[str]] = None,
         max_nested_depth: int = 2,
         instance: Optional[models.Model] = None,
+        info: Any = None,
     ) -> dict[str, Any]:
+        """
+        Return the form values of one record.
+
+        With ``user`` or ``info``, fields the user cannot read in full are left out:
+        a mask shown in a form would be saved back as the value.
+        """
+        if user is None and info is not None:
+            user = info.context.user
         try:
             model = apps.get_model(app_name, model_name)
         except LookupError:
@@ -319,6 +372,8 @@ class FormConfigExtractor(
                         model._meta.label,
                         field_name,
                     )
+            if field_name and not self._can_show(user, model, field_name):
+                continue
 
             if field.is_relation:
                 # For relations, return ids
@@ -337,7 +392,15 @@ class FormConfigExtractor(
                         if field.many_to_many or field.one_to_many:
                             related_manager = getattr(instance, field.name, None)
                             if related_manager is not None:
+                                # Plain ids stay complete: the form saves them back with
+                                # `set`, so a hidden id would be erased on save.
                                 relation_qs = related_manager.all()
+                                if include_this_relation_nested:
+                                    relation_qs = self._visible_related(
+                                        relation_qs, info
+                                    )
+                                    if relation_qs is None:
+                                        continue
                                 if include_this_relation_nested:
                                     relation_qs = self._optimize_related_queryset(
                                         relation_qs,
@@ -362,6 +425,8 @@ class FormConfigExtractor(
                                             depth=1,
                                             max_depth=max_nested_depth,
                                             exclude_relation_fields=exclude_relations,
+                                            user=user,
+                                            info=info,
                                         )
                                         for obj in relation_qs
                                     ]
@@ -376,16 +441,29 @@ class FormConfigExtractor(
                                         ]
                         else:
                             related_obj = getattr(instance, field.name, None)
-                            if include_this_relation_nested and related_obj is not None:
-                                data[field.name] = self._serialize_related_instance(
-                                    related_obj,
-                                    depth=1,
-                                    max_depth=max_nested_depth,
-                                )
+                            if related_obj is None:
+                                data[field.name] = None
                             else:
-                                data[field.name] = (
-                                    related_obj.pk if related_obj else None
+                                visible_qs = self._visible_related(
+                                    type(related_obj)._default_manager.all(), info
                                 )
+                                if (
+                                    visible_qs is None
+                                    or not visible_qs.filter(pk=related_obj.pk).exists()
+                                ):
+                                    # Keep the id, hide the details: None would be
+                                    # saved back as a disconnect.
+                                    data[field.name] = related_obj.pk
+                                elif include_this_relation_nested:
+                                    data[field.name] = self._serialize_related_instance(
+                                        related_obj,
+                                        depth=1,
+                                        max_depth=max_nested_depth,
+                                        user=user,
+                                        info=info,
+                                    )
+                                else:
+                                    data[field.name] = related_obj.pk
                     except Exception:
                         logger.debug(
                             "Failed to extract relation initial value for %s.%s.",
@@ -410,6 +488,24 @@ class FormConfigExtractor(
 
         # Convert keys to camelCase for frontend consistency
         return {to_camel_case(k): v for k, v in data.items()}
+
+    @staticmethod
+    def _can_show(user: Any, model: type[models.Model], field_name: str) -> bool:
+        return user is None or is_path_readable(user, model, field_name)
+
+    def _visible_related(
+        self, queryset: models.QuerySet, info: Any
+    ) -> Optional[models.QuerySet]:
+        """Apply the list rules to related rows, or return None when refused."""
+        if info is None:
+            return queryset
+        try:
+            ensure_list_access(info, queryset.model, self.schema_name)
+        except GraphQLError:
+            return None
+        return scope_to_visible(
+            queryset, info, queryset.model, schema_name=self.schema_name
+        )
 
     def _load_instance(
         self,
@@ -568,6 +664,8 @@ class FormConfigExtractor(
         depth: int,
         max_depth: int,
         exclude_relation_fields: Optional[set[str]] = None,
+        user: Any = None,
+        info: Any = None,
     ) -> dict[str, Any]:
         from graphene.utils.str_converters import to_camel_case
 
@@ -586,6 +684,8 @@ class FormConfigExtractor(
             if is_historical_relation_field(field):
                 continue
             if field.is_relation and field.name in excluded_relations:
+                continue
+            if not self._can_show(user, instance.__class__, field.name):
                 continue
             try:
                 if not graphql_meta.should_expose_field(field.name, for_input=True):
@@ -620,6 +720,7 @@ class FormConfigExtractor(
                                 obj.pk for obj in relation_qs
                             ]
                     else:
+                        # Only ids here; hiding one would erase it on save.
                         related_obj = getattr(instance, field.name, None)
                         payload[to_camel_case(field.name)] = (
                             related_obj.pk if related_obj else None

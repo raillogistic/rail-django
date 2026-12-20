@@ -3,6 +3,7 @@ from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.core.cache import cache
 from django.test import override_settings
 
 from tests.integration.test_helpers_graphql_endpoint import (
@@ -173,6 +174,7 @@ def test_login_error_logs_redact_sensitive_values(client, caplog):
     RAIL_DJANGO_GRAPHQL_SCHEMAS=TEST_GRAPHQL_SCHEMAS,
 )
 def test_login_mutation_accepts_email_and_rejects_shared_email(client):
+    cache.clear()  # earlier tests' login attempts would trip the rate limit
     User = get_user_model()
     User.objects.create_user(
         username="email_login_user",

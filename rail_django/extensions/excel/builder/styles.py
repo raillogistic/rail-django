@@ -7,6 +7,7 @@ including headers, data cells, borders, and number formats.
 
 from datetime import date, datetime
 from decimal import Decimal
+from functools import lru_cache
 from typing import Any, Dict, Optional
 
 # Optional openpyxl support
@@ -85,6 +86,32 @@ def _get_column_width(value: Any, min_width: int = 8, max_width: int = 50) -> in
     return max(min_width, min(width, max_width))
 
 
+@lru_cache(maxsize=256)
+def _cached_font(bold: bool, size: int, color: Optional[str]) -> Any:
+    kwargs: Dict[str, Any] = {"size": size}
+    if bold:
+        kwargs["bold"] = True
+    if color:
+        kwargs["color"] = color
+    return Font(**kwargs)
+
+
+@lru_cache(maxsize=256)
+def _cached_fill(color: str) -> Any:
+    return PatternFill(start_color=color, end_color=color, fill_type="solid")
+
+
+@lru_cache(maxsize=256)
+def _cached_alignment(horizontal: str, wrap_text: bool) -> Any:
+    return Alignment(horizontal=horizontal, vertical="center", wrap_text=wrap_text)
+
+
+@lru_cache(maxsize=256)
+def _cached_border(style: str, color: str) -> Any:
+    side = Side(style=style, color=color)
+    return Border(left=side, right=side, top=side, bottom=side)
+
+
 def _apply_header_style(
     cell: Any, header_style: Dict[str, Any], borders: Optional[Dict[str, Any]] = None
 ) -> None:
@@ -99,34 +126,25 @@ def _apply_header_style(
     if not OPENPYXL_STYLES_AVAILABLE:
         return
 
-    font_kwargs: Dict[str, Any] = {
-        "bold": header_style.get("bold", True),
-        "size": header_style.get("font_size", 11),
-    }
-    if header_style.get("font_color"):
-        font_kwargs["color"] = header_style["font_color"]
-
-    cell.font = Font(**font_kwargs)
+    cell.font = _cached_font(
+        bool(header_style.get("bold", True)),
+        int(header_style.get("font_size", 11)),
+        header_style.get("font_color") or None,
+    )
 
     if header_style.get("fill_color"):
-        cell.fill = PatternFill(
-            start_color=header_style["fill_color"],
-            end_color=header_style["fill_color"],
-            fill_type="solid",
-        )
+        cell.fill = _cached_fill(str(header_style["fill_color"]))
 
-    alignment = header_style.get("alignment", "center")
-    cell.alignment = Alignment(
-        horizontal=alignment,
-        vertical="center",
-        wrap_text=header_style.get("wrap_text", False),
+    cell.alignment = _cached_alignment(
+        str(header_style.get("alignment", "center")),
+        bool(header_style.get("wrap_text", False)),
     )
 
     if borders and borders.get("enable", True):
-        border_color = borders.get("color", "D4D4D4")
-        border_style = borders.get("style", "thin")
-        side = Side(style=border_style, color=border_color)
-        cell.border = Border(left=side, right=side, top=side, bottom=side)
+        cell.border = _cached_border(
+            str(borders.get("style", "thin")),
+            str(borders.get("color", "D4D4D4")),
+        )
 
 
 def _apply_cell_style(
@@ -149,15 +167,11 @@ def _apply_cell_style(
     if not OPENPYXL_STYLES_AVAILABLE:
         return
 
-    font_kwargs: Dict[str, Any] = {
-        "size": cell_style.get("font_size", 11),
-    }
-    if cell_style.get("bold"):
-        font_kwargs["bold"] = True
-    if cell_style.get("font_color"):
-        font_kwargs["color"] = cell_style["font_color"]
-
-    cell.font = Font(**font_kwargs)
+    cell.font = _cached_font(
+        bool(cell_style.get("bold", False)),
+        int(cell_style.get("font_size", 11)),
+        cell_style.get("font_color") or None,
+    )
 
     # Apply alternating row colors
     if alternating and alternating.get("enable", True):
@@ -166,24 +180,18 @@ def _apply_cell_style(
         else:
             fill_color = alternating.get("odd_fill_color", "FFFFFF")
         if fill_color and fill_color.upper() != "FFFFFF":
-            cell.fill = PatternFill(
-                start_color=fill_color,
-                end_color=fill_color,
-                fill_type="solid",
-            )
+            cell.fill = _cached_fill(str(fill_color))
 
-    alignment = cell_style.get("alignment", "left")
-    cell.alignment = Alignment(
-        horizontal=alignment,
-        vertical="center",
-        wrap_text=cell_style.get("wrap_text", False),
+    cell.alignment = _cached_alignment(
+        str(cell_style.get("alignment", "left")),
+        bool(cell_style.get("wrap_text", False)),
     )
 
     if borders and borders.get("enable", True):
-        border_color = borders.get("color", "D4D4D4")
-        border_style = borders.get("style", "thin")
-        side = Side(style=border_style, color=border_color)
-        cell.border = Border(left=side, right=side, top=side, bottom=side)
+        cell.border = _cached_border(
+            str(borders.get("style", "thin")),
+            str(borders.get("color", "D4D4D4")),
+        )
 
 
 def _apply_number_format(

@@ -41,12 +41,17 @@ dependencies = [
     "requests>=2.32.4",
     "sentry-sdk>=2.8.0",
     "pillow>=10.3.0",
+    "packaging>=23.0",
 ]
 
 [project.optional-dependencies]
 subscriptions = [
     "channels>=4.0.0",
     "daphne>=4.0.0",
+]
+dev = [
+    "pytest>=7.4.0",
+    "pytest-django>=4.5.0",
 ]
 
 [project.urls]

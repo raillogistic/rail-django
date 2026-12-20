@@ -68,4 +68,4 @@ def test_detail_permissions_fail_closed_on_conflicting_read_signals(gql_client, 
     result = payload["data"]["modelDetailContract"]
     assert result["ok"] is False
     assert result["reason"] == "Access denied"
-    assert result["contract"]["permissions"]["modelReadable"] is False
+    assert result["contract"] is None  # a refused user gets no contract at all

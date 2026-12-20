@@ -259,20 +259,37 @@ def test_table_rows_reapply_custom_scope_before_count_and_pagination(monkeypatch
         apply_custom_resolver=lambda name, qs, info: qs.filter(pk__in=scope),
     ))
     monkeypatch.setattr(data_resolver, "get_cache", lambda key: {"items": [{"id": 999}]})
+    # Rows come from the shared visibility helper, which applies the list resolver.
+    monkeypatch.setattr(
+        data_resolver,
+        "get_visible_queryset",
+        lambda info, model, **kwargs: model.objects.filter(pk__in=scope),
+    )
+    info = SimpleNamespace(context=SimpleNamespace(user=None, schema_name="default"))
     request = {"app": "tests", "model": "TestCustomer", "pageSize": 1}
-    first = data_resolver.resolve_table_rows(request)
+    first = data_resolver.resolve_table_rows(request, info=info)
     assert first["items"] == [{"id": 1, "name": "A"}]
     assert first["pageInfo"]["totalCount"] == 1
     scope[:] = [2]
-    second = data_resolver.resolve_table_rows(request)
+    second = data_resolver.resolve_table_rows(request, info=info)
     assert second["items"] == [{"id": 2, "name": "B"}]
     assert second["pageInfo"]["totalCount"] == 1
+
+
+class _Row(dict):
+    """A fake model row: the delete action reads ``pk`` like on a real instance."""
+
+    pk = property(lambda self: self["id"])
+
+
+class FakeRowModel(FakeModel):
+    objects = FakeQuerySet([_Row(id=1, name="A"), _Row(id=2, name="B")])
 
 
 def test_table_action_delete_removes_rows(monkeypatch):
     monkeypatch.setattr(
         "rail_django.extensions.table.services.action_executor.resolve_table_model",
-        lambda app, model: FakeModel,
+        lambda app, model: FakeRowModel,
     )
     monkeypatch.setattr(
         "rail_django.extensions.table.services.action_executor.get_table_permissions",

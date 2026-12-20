@@ -298,20 +298,19 @@ class FieldExtractorMixin:
 
             readable, writable, visibility = True, False, "VISIBLE"
             if wants("readable") or wants("writable") or wants("visibility"):
-                if user:
-                    try:
-                        perm = field_permission_manager.check_field_permission(
-                            user, model, property_name, instance=None
-                        )
-                        readable = perm.visibility != FieldVisibility.HIDDEN
-                        writable = False
-                        visibility = (
-                            perm.visibility.name
-                            if hasattr(perm.visibility, "name")
-                            else "VISIBLE"
-                        )
-                    except Exception:
-                        readable, writable, visibility = False, False, "HIDDEN"
+                try:
+                    perm = field_permission_manager.check_field_permission(
+                        user, model, property_name, instance=None
+                    )
+                    readable = perm.visibility != FieldVisibility.HIDDEN
+                    writable = False
+                    visibility = (
+                        perm.visibility.name
+                        if hasattr(perm.visibility, "name")
+                        else "VISIBLE"
+                    )
+                except Exception:
+                    readable, writable, visibility = False, False, "HIDDEN"
 
             return_type = getattr(property_info, "return_type", Any)
             graphql_type: Optional[str] = None
@@ -735,20 +734,19 @@ class FieldExtractorMixin:
             fsm_transitions = []
 
             if wants("readable") or wants("writable") or wants("visibility"):
-                if user:
-                    try:
-                        perm = field_permission_manager.check_field_permission(
-                            user, model, field.name, instance=None
-                        )
-                        readable = perm.visibility != FieldVisibility.HIDDEN
-                        writable = perm.can_write
-                        visibility = (
-                            perm.visibility.name
-                            if hasattr(perm.visibility, "name")
-                            else "VISIBLE"
-                        )
-                    except Exception:
-                        readable, writable, visibility = False, False, "HIDDEN"
+                try:
+                    perm = field_permission_manager.check_field_permission(
+                        user, model, field.name, instance=instance
+                    )
+                    readable = perm.visibility != FieldVisibility.HIDDEN
+                    writable = perm.can_write
+                    visibility = (
+                        perm.visibility.name
+                        if hasattr(perm.visibility, "name")
+                        else "VISIBLE"
+                    )
+                except Exception:
+                    readable, writable, visibility = False, False, "HIDDEN"
 
             if wants("choices") and hasattr(field, "choices") and field.choices:
                 choices = [
@@ -994,7 +992,7 @@ class FieldExtractorMixin:
             # Permission check
             readable, writable = True, True
             if wants("readable") or wants("writable"):
-                if user and hasattr(field, "name"):
+                if hasattr(field, "name"):
                     try:
                         perm = field_permission_manager.check_field_permission(
                             user, model, field.name, instance=None

@@ -463,6 +463,13 @@
         document.getElementById("memoryValue").textContent = memory == null ? "-" : `${Number(memory).toFixed(1)}%`;
       }
 
+      const escapeHtml = (value) => String(value ?? "")
+        .replaceAll("&", "&amp;")
+        .replaceAll("<", "&lt;")
+        .replaceAll(">", "&gt;")
+        .replaceAll('"', "&quot;")
+        .replaceAll("'", "&#039;");
+
       function updateComponents(data) {
         const components = buildComponents(data);
         const container = document.getElementById("componentsGrid");
@@ -479,10 +486,10 @@
           const html = `
             <article class="panel component">
               <div class="component-top">
-                <h3 class="component-name">${component.name}</h3>
+                <h3 class="component-name">${escapeHtml(component.name)}</h3>
                 <span class="badge ${status}">${status}</span>
               </div>
-              <p>${component.message || "No details"}</p>
+              <p>${escapeHtml(component.message || "No details")}</p>
               <p><strong>Response:</strong> ${responseMs}</p>
             </article>
           `;

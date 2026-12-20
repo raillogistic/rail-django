@@ -27,7 +27,9 @@ Refresh tokens can be rotated and protected against reuse:
 ```python
 JWT_ROTATE_REFRESH_TOKENS = True
 JWT_REFRESH_REUSE_DETECTION = True
-JWT_REFRESH_TOKEN_CACHE = "default"
+JWT_REFRESH_TOKEN_CACHE = "default"  # defaults to RAIL_DJANGO_SHARED_CACHE
+JWT_REFRESH_GRACE_SECONDS = 30
+RAIL_DJANGO_SHARED_CACHE = "default"  # cache shared by every web worker
 ```
 
 Cookie policies can be set globally (`JWT_COOKIE_*`) or per cookie
@@ -345,16 +347,15 @@ RAIL_DJANGO_GRAPHQL = {
         # Mutations are always audited. Queries are audited only when the root
         # field name or GraphQL operation name appears here.
         "audited_query_fields": ["me", "CustomerSearch"],
-        # Depth and complexity limits run only for these root query field names
-        # or operation names.
+        # Optional: run the depth and size limits only for these root query field
+        # names or operation names. Empty means every operation.
         "limited_query_fields": ["me", "CustomerSearch"],
     }
 }
 ```
 
-If both lists are empty, Rail Django still audits mutations, but it does not
-create `data.read` audit rows for queries and it does not apply query depth or
-complexity limits to reads.
+If both lists are empty, Rail Django audits mutations only, and applies the query
+limits to every operation.
 
 ## Rate limiting
 

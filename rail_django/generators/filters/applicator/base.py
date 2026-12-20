@@ -1,6 +1,7 @@
 """
 Base filter applicator with core logic for applying nested filter inputs to Django querysets.
 """
+import contextvars
 import logging
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Type
@@ -14,6 +15,9 @@ logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_FILTER_DEPTH = 10
 DEFAULT_MAX_FILTER_CLAUSES = 100
+_ACTIVE_FILTER_INFO: contextvars.ContextVar[Any] = contextvars.ContextVar(
+    "_rail_active_filter_info", default=None
+)
 
 
 class BaseFilterApplicatorMixin:
@@ -51,6 +55,30 @@ class BaseFilterApplicatorMixin:
             from ..mixins import HistoricalModelMixin
             self._historical_mixin = HistoricalModelMixin()
         return self._historical_mixin
+
+    def _get_related_queryset(
+        self, related_model: Type[models.Model], info: Any = None
+    ) -> models.QuerySet:
+        active_info = info if info is not None else _ACTIVE_FILTER_INFO.get()
+        if active_info is not None:
+            from ....generators.related_access import get_visible_queryset
+
+            return get_visible_queryset(
+                active_info,
+                related_model,
+                schema_name=self.schema_name,
+                operation="list",
+                enforce_access=True,
+            )
+        return related_model._default_manager.all()
+
+    def _is_related_model_scoped(
+        self, related_model: Type[models.Model], related_qs: models.QuerySet
+    ) -> bool:
+        if getattr(related_qs, "_rail_tenant_filter", None) is not None:
+            return True
+        graphql_meta = self._get_graphql_meta(related_model)
+        return bool(graphql_meta and graphql_meta.has_custom_resolver("list"))
 
     def _get_graphql_meta(self, model: Optional[Type[models.Model]]) -> Any:
         if model is None:
@@ -214,8 +242,29 @@ class BaseFilterApplicatorMixin:
         model: Optional[Type[models.Model]] = None,
         quick_filter_fields: Optional[List[str]] = None,
         user: Any = None,
+        info: Any = None,
     ) -> models.QuerySet:
         """Apply a where filter to a queryset. Main entry point for filter application."""
+        token = _ACTIVE_FILTER_INFO.set(info)
+        try:
+            return self._apply_where_filter_impl(
+                queryset,
+                where_input,
+                model=model,
+                quick_filter_fields=quick_filter_fields,
+                user=user,
+            )
+        finally:
+            _ACTIVE_FILTER_INFO.reset(token)
+
+    def _apply_where_filter_impl(
+        self,
+        queryset: models.QuerySet,
+        where_input: Dict[str, Any],
+        model: Optional[Type[models.Model]] = None,
+        quick_filter_fields: Optional[List[str]] = None,
+        user: Any = None,
+    ) -> models.QuerySet:
         from ..security import FilterSecurityError, validate_filter_complexity
 
         if not where_input:
@@ -230,10 +279,19 @@ class BaseFilterApplicatorMixin:
         if quick_filter_fields is None and model:
             try:
                 from ....core.meta import get_model_graphql_meta
+                from ....security.field_permissions import is_path_readable
+
                 meta = get_model_graphql_meta(model)
                 meta_quick_fields = list(getattr(meta.filtering, "quick", [])) if meta else []
                 if meta_quick_fields:
-                    quick_filter_fields = meta_quick_fields
+                    if user is not None:
+                        quick_filter_fields = [
+                            field
+                            for field in meta_quick_fields
+                            if is_path_readable(user, model, field)
+                        ]
+                    else:
+                        quick_filter_fields = meta_quick_fields
                 else:
                     quick_filter_fields = self._default_search_fields(model, user)
             except (ImportError, AttributeError):
@@ -282,10 +340,20 @@ class BaseFilterApplicatorMixin:
             queryset, where_input, model
         )
 
-        # Build main Q object
+        # Separate top-level @property filters from database filters so all SQL
+        # predicates narrow candidate rows before Python property evaluation runs.
+        prop_where: Dict[str, Any] = {}
+        db_where: Dict[str, Any] = {}
+        for k, v in where_input.items():
+            if v is not None and model is not None and self._is_property_field(model, k):
+                prop_where[k] = v
+            else:
+                db_where[k] = v
+
+        # Build main database Q object
         property_context = {"queryset": queryset, "cache": {}, "annotations": {}}
         q_object = self._build_q_from_where(
-            where_input, model, property_context=property_context
+            db_where, model, property_context=property_context
         )
         if property_context["annotations"]:
             queryset = queryset.alias(**property_context["annotations"])
@@ -307,7 +375,9 @@ class BaseFilterApplicatorMixin:
 
         # Apply quick filter
         if quick_value:
-            quick_q = self._get_quick_mixin().build_quick_filter_q(model, quick_value, quick_filter_fields)
+            quick_q = self._get_quick_mixin().build_quick_filter_q(
+                model, quick_value, quick_filter_fields
+            )
             if quick_q:
                 if any(self._is_to_many(model, path) for path in quick_filter_fields):
                     quick_q = self._match_parents(model, "", quick_q)
@@ -349,7 +419,9 @@ class BaseFilterApplicatorMixin:
         if date_trunc_filters and self.filtering_settings and getattr(self.filtering_settings, "enable_date_trunc_filters", False):
             for field_key, trunc_filter in date_trunc_filters.items():
                 base_field = field_key[:-6]
-                trunc_q, trunc_annotations = self._build_date_trunc_filter_q(base_field, trunc_filter)
+                trunc_q, trunc_annotations = self._build_date_trunc_filter_q(
+                    base_field, trunc_filter, model=model
+                )
                 if trunc_annotations:
                     queryset = queryset.annotate(**trunc_annotations)
                 if trunc_q:
@@ -359,7 +431,9 @@ class BaseFilterApplicatorMixin:
         if date_extract_filters and self.filtering_settings and getattr(self.filtering_settings, "enable_extract_date_filters", False):
             for field_key, extract_filter in date_extract_filters.items():
                 base_field = field_key[:-8]
-                extract_q, extract_annotations = self._build_date_extract_filter_q(base_field, extract_filter)
+                extract_q, extract_annotations = self._build_date_extract_filter_q(
+                    base_field, extract_filter, model=model
+                )
                 if extract_annotations:
                     queryset = queryset.annotate(**extract_annotations)
                 if extract_q:
@@ -367,6 +441,15 @@ class BaseFilterApplicatorMixin:
 
         if q_object:
             queryset = queryset.filter(q_object)
+
+        # Evaluate top-level property filters only after SQL predicates narrow queryset.
+        if prop_where:
+            prop_context = {"queryset": queryset, "cache": {}, "annotations": {}}
+            prop_q = self._build_q_from_where(
+                prop_where, model, property_context=prop_context
+            )
+            if prop_q:
+                queryset = queryset.filter(prop_q)
 
         if tenant_filter:
             try:

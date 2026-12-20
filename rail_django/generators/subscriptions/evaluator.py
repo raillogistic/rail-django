@@ -6,11 +6,12 @@ import copy
 import logging
 import re
 from datetime import timedelta
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Optional
 
 from django.db import models
 from django.utils import timezone
 
+from ..filters.security import FilterSecurityError, validate_regex_pattern
 from .utils import _coerce_date
 
 logger = logging.getLogger(__name__)
@@ -29,32 +30,6 @@ def _coerce_expected(value: Any) -> Any:
         coerced = [item.pk if isinstance(item, models.Model) else item for item in value]
         return tuple(coerced) if isinstance(value, tuple) else coerced
     return value
-
-
-def _coerce_iterable(value: Any) -> Iterable:
-    if value is None: return []
-    if hasattr(value, "all") and callable(value.all):
-        try: return list(value.all())
-        except Exception: return []
-    if isinstance(value, (list, tuple, set)): return list(value)
-    return [value]
-
-
-def _resolve_values(obj: Any, path_parts: Iterable[str]) -> list:
-    values = [obj]
-    for part in path_parts:
-        next_values = []
-        for value in values:
-            if value is None: continue
-            for item in _coerce_iterable(value):
-                try: attr = getattr(item, part)
-                except Exception: attr = None
-                if hasattr(attr, "all") and callable(attr.all):
-                    try: next_values.extend(list(attr.all()))
-                    except Exception: continue
-                else: next_values.append(attr)
-        values = next_values
-    return values
 
 
 def _compare_value(value: Any, lookup: str, expected: Any) -> bool:
@@ -100,8 +75,9 @@ def _compare_value(value: Any, lookup: str, expected: Any) -> bool:
     if lookup == "day": return getattr(value, "day", None) == expected
     if lookup in {"regex", "iregex"}:
         if value is None or expected is None: return False
+        pattern = validate_regex_pattern(str(expected))
         flags = re.IGNORECASE if lookup == "iregex" else 0
-        try: return re.search(str(expected), str(value), flags) is not None
+        try: return re.search(pattern, str(value), flags) is not None
         except Exception: return False
     if lookup in {"has_key", "has_keys", "has_any_keys"}:
         if not isinstance(value, dict): return False
@@ -142,53 +118,74 @@ def _compare_value(value: Any, lookup: str, expected: Any) -> bool:
     return False
 
 
-def _evaluate_filter_dict(instance: Any, filter_dict: dict[str, Any]) -> bool:
-    if not filter_dict: return True
-    if "AND" in filter_dict:
-        if not all(_evaluate_filter_dict(instance, item) for item in (filter_dict.get("AND") or [])): return False
-    if "OR" in filter_dict:
-        or_items = filter_dict.get("OR") or []
-        if or_items and not any(_evaluate_filter_dict(instance, item) for item in or_items): return False
-    if "NOT" in filter_dict:
-        if _evaluate_filter_dict(instance, filter_dict.get("NOT") or {}): return False
+def _read_expected(instance: models.Model, name: str, lookup: str, expected: Any) -> Any:
+    """Convert a filter value to the type of the field ("5" -> 5 for an id)."""
+    if lookup in {"isnull", "regex", "iregex", "has_key", "has_keys", "has_any_keys"}:
+        return expected
+    if lookup in {"year", "month", "day", "week_day", "hour"}:
+        return int(expected)
+    field = instance._meta.get_field(instance._meta.pk.name if name == "pk" else name)
+    field = getattr(field, "target_field", field)
+    if isinstance(expected, (list, tuple, set)):
+        return [field.to_python(item) for item in expected]
+    return field.to_python(expected)
 
-    for key, expected in filter_dict.items():
-        if key in {"AND", "OR", "NOT"}: continue
-        suffix_match = None
-        for suffix in _DATE_SUFFIXES:
-            suffix_token = f"_{suffix}"
-            if key.endswith(suffix_token):
-                suffix_match = suffix
-                field_path = key[: -len(suffix_token)]
-                if not expected: break
-                values = _resolve_values(instance, field_path.split("__")) if field_path else []
-                if not any(_compare_value(value, suffix, True) for value in values): return False
-                break
-        if suffix_match is not None: continue
-        parts = key.split("__")
-        lookup = "exact"
-        lookups = {"exact", "iexact", "contains", "icontains", "startswith", "istartswith", "endswith", "iendswith", "in", "gt", "gte", "lt", "lte", "range", "isnull", "year", "month", "day", "regex", "iregex", "has_key", "has_keys", "has_any_keys", "week_day", "today", "yesterday", "this_week", "past_week", "this_month", "past_month", "this_year", "past_year"}
-        if parts[-1] in lookups: lookup = parts.pop()
-        field_path = "__".join(parts)
-        if field_path.endswith("_count"):
-            base_field = field_path[: -len("_count")]
-            count_val = len(_resolve_values(instance, base_field.split("__")) if base_field else [])
-            if not _compare_value(count_val, lookup, expected): return False
-            continue
-        values = _resolve_values(instance, parts)
-        if lookup == "isnull" and not values: values = [None]
-        if not any(_compare_value(value, lookup, expected) for value in values): return False
+
+def _evaluate_operator(instance: models.Model, name: str, op: str, expected: Any, lookup: Optional[str]) -> bool:
+    value = getattr(instance, name)
+    if lookup in _DATE_SUFFIXES:
+        return _compare_value(value, lookup, expected)
+    if lookup == "between":
+        low, high = _read_expected(instance, name, lookup, expected)
+        return _compare_value(value, "range", (low, high))
+    if lookup == "date":
+        return _coerce_date(value) == models.DateField().to_python(expected)
+    if lookup == "neq":
+        return value is not None and not _compare_value(value, "exact", _read_expected(instance, name, lookup, expected))
+    if lookup == "not_in":
+        return value is not None and not _compare_value(value, "in", _read_expected(instance, name, lookup, expected))
+    if lookup is None:
+        raise ValueError(f"Filter {name}.{op} cannot be checked on a deleted record")
+    return _compare_value(value, lookup, _read_expected(instance, name, lookup, expected))
+
+
+def _evaluate_where(instance: models.Model, where: dict[str, Any], lookup_for: Callable[[str], Optional[str]]) -> bool:
+    """
+    Evaluate a GraphQL ``where`` input on a record that is no longer in the database.
+
+    Own fields and forward relations are supported. Anything else (related lists,
+    aggregates) raises: those rows may be gone too.
+    """
+    for key, condition in where.items():
+        if condition is None: continue
+        if key == "AND": matched = all(_evaluate_where(instance, item, lookup_for) for item in condition)
+        elif key == "OR": matched = not condition or any(_evaluate_where(instance, item, lookup_for) for item in condition)
+        elif key == "NOT": matched = not _evaluate_where(instance, condition, lookup_for)
+        else:
+            name = key.removesuffix("_rel")
+            field = instance._meta.get_field(instance._meta.pk.name if name in {"id", "pk"} else name)
+            if field.auto_created and field.is_relation or field.many_to_many:
+                raise ValueError(f"Filter {key} cannot be checked on a deleted record")
+            if field.is_relation and (key != name or not all(map(lookup_for, condition))):
+                related = getattr(instance, field.name)
+                matched = related is not None and _evaluate_where(related, condition, lookup_for)
+            else:
+                matched = all(
+                    _evaluate_operator(instance, field.name, op, expected, lookup_for(op))
+                    for op, expected in condition.items() if expected is not None
+                )
+        if not matched: return False
     return True
 
 
 def _matches_filters(instance: models.Model, model: type[models.Model], filters: Optional[dict[str, Any]], nested_filter_applicator: Any, *, use_db: bool) -> bool:
     if not filters: return True
-    if use_db and getattr(instance, "pk", None) is not None:
-        try:
+    filters = copy.deepcopy(filters)
+    try:
+        if use_db:
             queryset = model._default_manager.filter(pk=instance.pk)
-            if filters: queryset = nested_filter_applicator.apply_where_filter(queryset, copy.deepcopy(filters), model)
-            return queryset.exists()
-        except Exception as exc: logger.warning("Subscription filter evaluation failed for %s: %s", model.__name__, exc)
-    try: return _evaluate_filter_dict(instance, copy.deepcopy(filters) or {})
-    except Exception as exc: logger.warning("Fallback subscription filter evaluation failed for %s: %s", model.__name__, exc)
-    return False
+            return nested_filter_applicator.apply_where_filter(queryset, filters, model).exists()
+        return _evaluate_where(instance, filters, nested_filter_applicator._get_lookup_for_operator)
+    except Exception as exc:
+        logger.warning("Subscription filter evaluation failed for %s: %s", model.__name__, exc)
+        return False

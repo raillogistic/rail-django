@@ -160,7 +160,21 @@ def delete_auth_cookies(request):
     if not hasattr(request, "_delete_auth_cookies"):
         request._delete_auth_cookies = []
 
-    request._delete_auth_cookies.append(getattr(settings, "JWT_AUTH_COOKIE", "jwt"))
+    auth_policy = _resolve_cookie_policy("auth")
+    refresh_policy = _resolve_cookie_policy("refresh")
     request._delete_auth_cookies.append(
-        getattr(settings, "JWT_REFRESH_COOKIE", "refresh_token")
+        {
+            "key": getattr(settings, "JWT_AUTH_COOKIE", "jwt"),
+            "domain": auth_policy["domain"],
+            "path": auth_policy["path"],
+            "samesite": auth_policy["samesite"],
+        }
+    )
+    request._delete_auth_cookies.append(
+        {
+            "key": getattr(settings, "JWT_REFRESH_COOKIE", "refresh_token"),
+            "domain": refresh_policy["domain"],
+            "path": refresh_policy["path"],
+            "samesite": refresh_policy["samesite"],
+        }
     )

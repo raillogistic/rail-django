@@ -26,6 +26,7 @@ class TestMetadataCaching(TestCase):
         """Test retrieving from cache when DEBUG is False."""
         # Setup mock returns: version, static payload, dynamic overlay
         mock_cache.get.side_effect = [
+            "1",  # global version
             "12345",
             {"app": "app", "model": "model", "fields": []},
             {"permissions": {"can_list": True}, "mutations": [], "templates": []},
@@ -35,14 +36,15 @@ class TestMetadataCaching(TestCase):
 
         self.assertEqual(result["app"], "app")
         self.assertIn("permissions", result)
-        # Should be called 3 times: version + static + overlay
-        self.assertEqual(mock_cache.get.call_count, 3)
+        # Should be called 4 times: global version + version + static + overlay
+        self.assertEqual(mock_cache.get.call_count, 4)
 
     @override_settings(DEBUG=False)
     @patch("rail_django.extensions.metadata.utils.cache")
     def test_get_cached_schema_missing_overlay_is_a_miss(self, mock_cache):
         """Static part cached by another user, no overlay for this one: recompute, never deny."""
         mock_cache.get.side_effect = [
+            "1",  # global version
             "12345",
             {"app": "app", "model": "model", "fields": []},
             None,
@@ -78,7 +80,8 @@ class TestMetadataCaching(TestCase):
             (
                 call
                 for call in set_calls
-                if "metadata_static:12345:app:model" in call[0][0]
+                if call[0][0].startswith("metadata_static:12345:12345:")
+                and call[0][0].endswith(":app:model")
             ),
             None,
         )
@@ -86,7 +89,8 @@ class TestMetadataCaching(TestCase):
             (
                 call
                 for call in set_calls
-                if "metadata_overlay:12345:app:model" in call[0][0]
+                if call[0][0].startswith("metadata_overlay:12345:12345:")
+                and ":app:model" in call[0][0]
             ),
             None,
         )
@@ -101,6 +105,7 @@ class TestMetadataCaching(TestCase):
     def test_extractor_uses_cache(self, mock_get_meta, mock_get_model, mock_cache):
         """Test that extractor uses the cache."""
         mock_cache.get.side_effect = [
+            "1",  # global version
             "12345",
             {"app": "app", "model": "model", "fields": [], "metadata_version": "12345"},
             {"permissions": {}, "mutations": [], "templates": []},
@@ -124,6 +129,7 @@ class TestMetadataCaching(TestCase):
         mock_cache,
     ):
         mock_cache.get.side_effect = [
+            "1",  # global version
             "12345",
             {
                 "app": "app",
@@ -236,13 +242,14 @@ class TestMetadataCaching(TestCase):
 
         result = extractor.extract("app", "model", user=self.user)
 
-        self.assertEqual(result["metadata_version"], "dynamic_version_123")
+        self.assertEqual(result["metadata_version"], "1:dynamic_version_123")
 
     @override_settings(DEBUG=False)
     @patch("rail_django.extensions.metadata.utils.cache")
     def test_get_cached_schema_normalizes_sparse_filter_config(self, mock_cache):
         """Cached legacy filter config should be normalized to full required shape."""
         mock_cache.get.side_effect = [
+            "1",  # global version
             "12345",
             {
                 "app": "app",

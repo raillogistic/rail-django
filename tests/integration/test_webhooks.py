@@ -34,7 +34,7 @@ def test_webhook_fires_on_model_create():
             "rail_django.webhooks.signals.transaction.on_commit",
             side_effect=lambda func: func(),
         ):
-            with patch("rail_django.webhooks.dispatcher.requests.post") as post:
+            with patch("rail_django.webhooks.dispatcher.safe_http_request") as post:
                 post.return_value.ok = True
                 ensure_webhook_signals()
                 Client.objects.create(name="Acme", email="acme@example.com")

@@ -261,8 +261,19 @@ class EmptyPaginatedResult:
                 "per_page": per_page,
                 "has_next_page": False,
                 "has_previous_page": False,
+                "count_is_estimated": False,
             },
         )()
+
+
+_COUNT_PAGE_INFO_FIELDS = {
+    "pageInfo__totalCount",
+    "pageInfo__pageCount",
+    "pageInfo__countIsEstimated",
+    "page_info__total_count",
+    "page_info__page_count",
+    "page_info__count_is_estimated",
+}
 
 
 def generate_paginated_query(
@@ -390,6 +401,9 @@ def generate_paginated_query(
         load_items = not getattr(info, "field_nodes", None) or any(
             path == "items" or path.startswith("items__") for path in requested_fields
         )
+        if not skip_count and getattr(info, "field_nodes", None):
+            if not any(f in requested_fields for f in _COUNT_PAGE_INFO_FIELDS):
+                skip_count = True
         count_mode = _normalize_count_mode(
             kwargs.get(
                 "count_mode",
@@ -397,12 +411,9 @@ def generate_paginated_query(
             )
         )
 
-        # Apply query optimization
-        queryset = self.optimizer.optimize_queryset(queryset, info, model)
-
-        # Apply filters using pipeline
+        # Apply filters using pipeline against result_model
         context = QueryContext(
-            model=model,
+            model=result_model,
             queryset=queryset,
             info=info,
             kwargs=kwargs,
@@ -423,7 +434,7 @@ def generate_paginated_query(
 
         # Apply ordering using helper
         ordering_helper = QueryOrderingHelper(
-            self, model, ordering_config, self.settings
+            self, result_model, ordering_config, self.settings
         )
         queryset, items, has_prop_ordering, uncapped_total = ordering_helper.apply(
             queryset,
@@ -444,6 +455,9 @@ def generate_paginated_query(
                 has_next_page = queryset[end : end + 1].exists()
                 items = []
             else:
+                queryset = self.optimizer.optimize_queryset(
+                    queryset, info, result_model
+                )
                 items = list(queryset[start : end + 1])
                 has_next_page = len(items) > per_page
                 if has_next_page:
@@ -462,7 +476,7 @@ def generate_paginated_query(
             prefetch_relation_counts(
                 items, info, result_model, self.optimizer.analyzer, scope_related
             )
-            items = self._apply_field_masks(items, info, model)
+            items = self._apply_field_masks(items, info, result_model)
             return PaginatedResult(items=items, page_info=page_info)
 
         # Calculate pagination values (with total count)
@@ -488,22 +502,39 @@ def generate_paginated_query(
         else:
             page_count = 0
 
-        # Ensure page is within valid range
-        if page_count == 0:
-            page = 1
-        else:
-            page = max(1, min(page, page_count))
+        # Ensure page is within valid range unless count is estimated (avoid locking out new tail pages)
+        if not count_is_estimated:
+            if page_count == 0:
+                page = 1
+            else:
+                page = max(1, min(page, page_count))
 
-        # Apply pagination (with total count)
         start = (page - 1) * per_page
         end = start + per_page
 
         if not load_items:
             items = []
+            has_next_page = page < page_count
         elif items is not None:
+            if count_is_estimated:
+                has_next_page = len(items) > end
+            else:
+                has_next_page = page < page_count
             items = items[start:end]
         else:
-            items = list(queryset[start:end])
+            queryset = self.optimizer.optimize_queryset(
+                queryset, info, result_model
+            )
+            if count_is_estimated:
+                items = list(queryset[start : end + 1])
+                has_next_page = len(items) > per_page
+                if has_next_page:
+                    items = items[:per_page]
+                if items and page > page_count:
+                    page_count = page + (1 if has_next_page else 0)
+            else:
+                items = list(queryset[start:end])
+                has_next_page = page < page_count
 
         # Create pagination info
         page_info = PaginationInfo(
@@ -511,7 +542,7 @@ def generate_paginated_query(
             page_count=page_count,
             current_page=page,
             per_page=per_page,
-            has_next_page=page < page_count,
+            has_next_page=has_next_page,
             has_previous_page=page > 1,
             count_is_estimated=count_is_estimated,
         )
@@ -519,7 +550,7 @@ def generate_paginated_query(
         prefetch_relation_counts(
             items, info, result_model, self.optimizer.analyzer, scope_related
         )
-        items = self._apply_field_masks(items, info, model)
+        items = self._apply_field_masks(items, info, result_model)
         return PaginatedResult(items=items, page_info=page_info)
 
     # Build arguments using shared builder

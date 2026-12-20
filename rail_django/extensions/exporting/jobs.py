@@ -13,7 +13,11 @@ from typing import Any, Optional
 from django.utils import timezone
 
 from ..async_jobs import JobCache, build_storage_dir, parse_iso_datetime as parse_iso_datetime_util
-from ..async_jobs import build_job_request, resolve_managed_job_file
+from ..async_jobs import (
+    build_job_request,
+    remove_expired_job_files,
+    resolve_managed_job_file,
+)
 from .config import get_export_settings
 
 logger = logging.getLogger(__name__)
@@ -233,6 +237,7 @@ def run_export_job(job_id: str) -> None:
             raise ExportError("group_by is only supported for xlsx exports")
 
         storage_dir = get_export_storage_dir(export_settings)
+        remove_expired_job_files(storage_dir, timeout)
         file_path = storage_dir / f"{job_id}.{file_extension}"
 
         if async_settings.get("track_progress", True):

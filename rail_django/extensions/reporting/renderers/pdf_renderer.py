@@ -22,6 +22,25 @@ except ImportError:
     HAS_WEASYPRINT = False
 
 
+ALLOWED_PAGE_SIZES = {
+    "A3": "A3",
+    "A4": "A4",
+    "A5": "A5",
+    "B4": "B4",
+    "B5": "B5",
+    "LETTER": "letter",
+    "LEGAL": "legal",
+}
+ALLOWED_ORIENTATIONS = {"portrait", "landscape"}
+
+
+def _blocked_url_fetcher(url: str, *args: Any, **kwargs: Any):
+    """Block external network/filesystem fetches from WeasyPrint templates."""
+    raise ValueError(
+        f"Le chargement de ressources externes est desactive dans l'export PDF: {url}"
+    )
+
+
 class PdfRenderer(ExportRenderer):
     """
     Renderer PDF pour les exports de données reporting.
@@ -72,8 +91,19 @@ class PdfRenderer(ExportRenderer):
         options = options or {}
         title = str(options.get("title", "Export BI"))
         description = str(options.get("description", ""))
-        orientation = str(options.get("orientation", "landscape"))
-        page_size = str(options.get("page_size", "A4"))
+        raw_orientation = str(options.get("orientation", "landscape") or "landscape").strip().lower()
+        if raw_orientation not in ALLOWED_ORIENTATIONS:
+            raise ValueError(
+                f"Orientation PDF non autorisee: {raw_orientation}"
+            )
+        orientation = raw_orientation
+
+        raw_page_size = str(options.get("page_size", "A4") or "A4").strip().upper()
+        if raw_page_size not in ALLOWED_PAGE_SIZES:
+            raise ValueError(
+                f"Format de page PDF non autorise: {raw_page_size}"
+            )
+        page_size = ALLOWED_PAGE_SIZES[raw_page_size]
 
         rows = payload.get("rows") or []
 
@@ -102,7 +132,7 @@ class PdfRenderer(ExportRenderer):
             page_size=page_size,
         )
 
-        doc = weasyprint.HTML(string=html)
+        doc = weasyprint.HTML(string=html, url_fetcher=_blocked_url_fetcher)
         return doc.write_pdf()
 
     @staticmethod

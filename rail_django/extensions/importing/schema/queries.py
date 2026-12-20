@@ -2,15 +2,20 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import graphene
+from django.urls import reverse
 
 from ..models import ImportBatch
 from ..services import (
     get_import_batch,
     list_import_batches,
+    require_batch_access,
     require_import_access,
     resolve_template_descriptor,
 )
+from ..services.error_report import REPORT_DIRECTORY
 from .types import (
     ImportBatchStatusEnum,
     ImportErrorReportFormatEnum,
@@ -52,14 +57,16 @@ class ImportQuery(graphene.ObjectType):
     def resolve_model_import_template(self, info, app_label: str, model_name: str):
         user = getattr(info.context, "user", None)
         require_import_access(user, app_label=app_label, model_name=model_name)
-        return resolve_template_descriptor(app_label=app_label, model_name=model_name)
+        return resolve_template_descriptor(
+            app_label=app_label, model_name=model_name, user=user
+        )
 
     def resolve_model_import_batch(self, info, batch_id: str):
         batch = get_import_batch(batch_id)
         if batch is None:
             return None
         user = getattr(info.context, "user", None)
-        require_import_access(user, app_label=batch.app_label, model_name=batch.model_name)
+        require_batch_access(user, batch)
         return batch
 
     def resolve_model_import_batch_pages(
@@ -83,6 +90,7 @@ class ImportQuery(graphene.ObjectType):
             app_label=app_label,
             model_name=model_name,
             status=_enum_value(status),
+            user=user,
         )
         return {
             "page": safe_page,
@@ -94,14 +102,14 @@ class ImportQuery(graphene.ObjectType):
     def resolve_model_import_error_report(self, info, batch_id: str, format="CSV"):
         batch = (
             ImportBatch.objects.filter(id=batch_id)
-            .only("id", "app_label", "model_name", "error_report_path")
+            .only("id", "app_label", "model_name", "uploaded_by_user_id", "error_report_path")
             .first()
         )
         if batch is None:
             return None
 
         user = getattr(info.context, "user", None)
-        require_import_access(user, app_label=batch.app_label, model_name=batch.model_name)
+        require_batch_access(user, batch)
 
         if not batch.error_report_path:
             return None
@@ -109,6 +117,9 @@ class ImportQuery(graphene.ObjectType):
         return {
             "file_name": f"import-errors-{batch.id}.{str(_enum_value(format)).lower()}",
             "content_type": "text/csv",
-            "download_url": batch.error_report_path,
+            "download_url": reverse(
+                "schema_api:protected-media",
+                args=[f"{REPORT_DIRECTORY}/{Path(batch.error_report_path).name}"],
+            ),
             "expires_at": None,
         }

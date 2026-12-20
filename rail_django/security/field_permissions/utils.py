@@ -549,6 +549,38 @@ def _resolve_relation_or_field(
     return None
 
 
+def _user_can_traverse_related_model(
+    user: Any, related_model: Type[models.Model]
+) -> bool:
+    """Verify the user has model-level read access to a traversed relation target."""
+    if getattr(user, "is_superuser", False):
+        return True
+    try:
+        from rail_django.config_proxy import get_setting
+        from rail_django.core.meta import get_model_graphql_meta
+
+        if not get_setting("security_settings.enable_authorization", True):
+            return True
+        if not get_setting("query_settings.require_model_permissions", True):
+            return True
+        graphql_meta = get_model_graphql_meta(related_model)
+        guards = getattr(graphql_meta, "_operation_guards", None) or {}
+        if "list" in guards or "*" in guards:
+            return True
+        if not user or not getattr(user, "is_authenticated", False):
+            return False
+        codename = str(
+            get_setting("query_settings.model_permission_codename", "view") or ""
+        ).strip()
+        if not codename:
+            return True
+        perm = f"{related_model._meta.app_label}.{codename}_{related_model._meta.model_name}"
+        has_perm = getattr(user, "has_perm", None)
+        return bool(callable(has_perm) and has_perm(perm))
+    except Exception:
+        return False
+
+
 def is_path_readable(
     user: Optional["AbstractUser"], model_class: Type[models.Model], path: str
 ) -> bool:
@@ -588,6 +620,8 @@ def is_path_readable(
         if related_model is None:
             # What follows is a lookup or a transform, not another field.
             return True
+        if not _user_can_traverse_related_model(user, related_model):
+            return False
         current_model = related_model
     return True
 

@@ -8,6 +8,7 @@ from django.core.serializers.json import DjangoJSONEncoder
 from django.db.models import Q
 from graphql import GraphQLError
 from ....core.meta import get_model_graphql_meta
+from ....generators.related_access import get_visible_queryset
 
 from ..cache.keys import table_rows_key
 from ..cache.store import get_cache, set_cache
@@ -22,7 +23,6 @@ from ..security.access import (
     resolve_table_model,
 )
 from ..security.field_masking import apply_field_masking
-from ..security.input_validator import sanitize_text
 
 
 _ALLOWED_FILTER_LOOKUPS = {
@@ -95,9 +95,7 @@ def _normalize_filters(where: dict, allowed_fields: set[str]) -> dict:
         if field_name not in allowed_fields or lookup not in _ALLOWED_FILTER_LOOKUPS:
             continue
         normalized_key = field_name if lookup == "exact" else f"{field_name}__{lookup}"
-        if isinstance(value, str):
-            normalized[normalized_key] = sanitize_text(value)
-        elif lookup == "in" and isinstance(value, (list, tuple)):
+        if lookup == "in" and isinstance(value, (list, tuple)):
             normalized[normalized_key] = list(value)
         else:
             normalized[normalized_key] = value
@@ -135,8 +133,9 @@ def resolve_table_rows(input_data: dict, *, info=None) -> dict:
         user,
         model_cls,
     )
-    allowed_fields = set(visible_fields)
-    if not allowed_fields:
+    # Filtering or sorting on a masked field would reveal its value.
+    allowed_fields = set(visible_fields) - set(masked_fields)
+    if not visible_fields:
         raise GraphQLError("No readable fields are available for this table.")
 
     normalized_where = _normalize_filters(
@@ -159,21 +158,34 @@ def resolve_table_rows(input_data: dict, *, info=None) -> dict:
         "where": normalized_where,
         "distinct_on": distinct_on,
         "presets": presets,
-        "fields": sorted(allowed_fields),
+        "fields": sorted(visible_fields),
     }
+    tenant_id = (
+        getattr(getattr(info, "context", None), "tenant_id", None)
+        or getattr(user, "tenant_id", None)
+    )
     cache_key = table_rows_key(
         app,
         model,
         user_scope=_table_user_scope(user),
         payload=cache_payload,
+        tenant_id=str(tenant_id) if tenant_id is not None else None,
     )
     cached = get_cache(cache_key) if not scoped else None
     if isinstance(cached, dict):
         return cached
 
-    qs = model_cls.objects.all()
-    if scoped:
-        qs = graphql_meta.apply_custom_resolver("list", qs, info)
+    qs = (
+        get_visible_queryset(
+            info,
+            model_cls,
+            schema_name=schema_name,
+            operation="list",
+            enforce_access=False,
+        )
+        if info is not None
+        else model_cls.objects.all()
+    )
 
     if quick_search:
         text_fields = [
@@ -199,7 +211,8 @@ def resolve_table_rows(input_data: dict, *, info=None) -> dict:
                     qs = qs.filter(**{field: preset["value"]})
 
     with profile_block(record_metric, "table.rows.resolve.seconds"):
-        qs = qs.order_by(*normalized_ordering)
+        # The primary key breaks ties, so pages never repeat or skip a row.
+        qs = qs.order_by(*normalized_ordering, "pk")
         if distinct_on and isinstance(distinct_on, str) and distinct_on in allowed_fields:
             qs = qs.distinct(distinct_on)
         elif distinct_on:

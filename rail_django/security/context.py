@@ -1,10 +1,19 @@
+import hashlib
+import re
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Optional
 from uuid import uuid4
-from django.conf import settings
 from django.http import HttpRequest
-from ..utils.network import is_trusted_proxy
+from ..utils.network import get_client_ip as network_get_client_ip
+
+_CORRELATION_ID_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _session_fingerprint(request: HttpRequest) -> Optional[str]:
+    """Identify a session in the audit trail without storing the key that opens it."""
+    key = getattr(getattr(request, "session", None), "session_key", None)
+    return hashlib.sha256(str(key).encode()).hexdigest() if key else None
 
 
 @dataclass
@@ -24,7 +33,7 @@ class Actor:
             username=user.username if user and user.is_authenticated else None,
             client_ip=get_client_ip(request),
             user_agent=request.META.get("HTTP_USER_AGENT", "unknown")[:500],
-            session_id=request.session.session_key if hasattr(request, "session") else None,
+            session_id=_session_fingerprint(request),
         )
 
 
@@ -45,8 +54,14 @@ class SecurityContext:
 
     @classmethod
     def from_request(cls, request: HttpRequest) -> "SecurityContext":
+        raw_cid = request.META.get("HTTP_X_CORRELATION_ID")
+        correlation_id = (
+            raw_cid
+            if isinstance(raw_cid, str) and _CORRELATION_ID_RE.match(raw_cid)
+            else str(uuid4())
+        )
         return cls(
-            correlation_id=request.META.get("HTTP_X_CORRELATION_ID") or str(uuid4()),
+            correlation_id=correlation_id,
             actor=Actor.from_request(request),
             request_path=request.path,
             request_method=request.method,
@@ -61,33 +76,4 @@ class SecurityContext:
 
 def get_client_ip(request: HttpRequest) -> str:
     """Extract client IP from request headers."""
-    raw = getattr(settings, "RAIL_DJANGO_TRUSTED_PROXIES", [])
-    if raw is None:
-        trusted_proxies: list[str] = []
-    elif isinstance(raw, (list, tuple, set)):
-        trusted_proxies = [str(proxy).strip() for proxy in raw if str(proxy).strip()]
-    else:
-        value = str(raw).strip()
-        trusted_proxies = [value] if value else []
-
-    remote_addr = (request.META.get("REMOTE_ADDR", "") or "").strip()
-    forwarded = (request.META.get("HTTP_X_FORWARDED_FOR", "") or "").strip()
-    real_ip = (request.META.get("HTTP_X_REAL_IP", "") or "").strip()
-
-    if (
-        remote_addr
-        and trusted_proxies
-        and is_trusted_proxy(remote_addr, trusted_proxies)
-    ):
-        if forwarded:
-            candidate = forwarded.split(",", 1)[0].strip()
-            if candidate:
-                return candidate
-        if real_ip:
-            return real_ip
-
-    if remote_addr:
-        return remote_addr
-    if real_ip:
-        return real_ip
-    return "unknown"
+    return network_get_client_ip(request, default="unknown") or "unknown"

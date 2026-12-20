@@ -6,7 +6,7 @@ import hashlib
 import json
 from typing import Any, Optional, Union
 
-from graphql import GraphQLResolveInfo
+from graphql import GraphQLResolveInfo, print_ast
 
 
 def _resolve_cache_scopes(
@@ -52,8 +52,22 @@ def _build_query_cache_key(
         operation_name = operation.name.value
 
     variables = info.variable_values or {}
-    query_text = str(operation) if operation is not None else ""
+    fragment_parts = []
+    fragments = getattr(info, "fragments", None) or {}
+    for frag_name in sorted(fragments.keys()):
+        try:
+            fragment_parts.append(print_ast(fragments[frag_name]))
+        except Exception:
+            fragment_parts.append(str(fragments[frag_name]))
+    query_parts = [print_ast(operation) if operation is not None else "", *fragment_parts]
+    query_text = "\n".join(part for part in query_parts if part)
     query_hash = hashlib.sha256(query_text.encode("utf-8")).hexdigest()
+    context = getattr(info, "context", None)
+    tenant_id = (
+        context.get("tenant_id")
+        if isinstance(context, dict)
+        else getattr(context, "tenant_id", None)
+    )
 
     payload = {
         "schema": schema_name or "default",
@@ -62,6 +76,7 @@ def _build_query_cache_key(
         "query_hash": query_hash,
         "variables": variables,
         "user_id": user_id,
+        "tenant_id": tenant_id,
         "versions": versions,
         "cache_buster": cache_buster,
     }

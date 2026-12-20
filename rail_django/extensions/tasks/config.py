@@ -54,7 +54,7 @@ def get_task_settings(schema_name: Optional[str] = None) -> TaskSettings:
         get_setting("task_settings.result_ttl_seconds", 86400, schema_name), 86400
     )
     max_retries = _coerce_int(
-        get_setting("task_settings.max_retries", 3, schema_name), 3
+        get_setting("task_settings.max_retries", 0, schema_name), 0
     )
     retry_backoff = _coerce_bool(
         get_setting("task_settings.retry_backoff", True, schema_name), True

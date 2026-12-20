@@ -8,11 +8,12 @@ with validation and relationship management.
 import uuid
 from typing import Any, Optional, Type
 
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, models
 
 import graphene
 from ...security.field_permissions.defaults import apply_restricted_field_defaults
+from ..pipeline.utils import auto_populate_created_by, normalize_enum_inputs
 from .operations import RelationOperationProcessor
 
 class NestedCreateMixin:
@@ -32,6 +33,8 @@ class NestedCreateMixin:
         input_data: dict[str, Any],
         parent_instance: Optional[models.Model] = None,
         info: Optional[graphene.ResolveInfo] = None,
+        *,
+        parent_field: Optional[str] = None,
     ) -> models.Model:
         """
         Handles nested create operations with validation and relationship management.
@@ -50,58 +53,45 @@ class NestedCreateMixin:
         """
         try:
             self._ensure_operation_access(model, "create", info)
+            user = getattr(getattr(info, "context", None), "user", None)
             # First, process nested_ prefixed fields (now Unified Input pass-through)
             processed_input = self.process_relation_input(input_data)
+            processed_input = normalize_enum_inputs(processed_input, model)
+            if getattr(self, "input_validator", None) is not None:
+                processed_input = self.input_validator.validate_and_sanitize(
+                    model.__name__, processed_input
+                )
             processed_input = self._apply_tenant_input(
                 processed_input, info, model, operation="create"
             )
 
-            # Separate regular fields from nested relationship fields
-            regular_fields = {}
-            nested_fields = {}
-            m2m_fields = {}
-            reverse_fields = {}
-
-            # Get reverse relationships for this model
-            reverse_relations = self._get_reverse_relations(model)
-
-            for field_name, value in processed_input.items():
-                if field_name == "id":
-                    continue  # Skip ID field
-
-                # Check if this is a reverse relationship field
-                if field_name in reverse_relations:
-                    reverse_fields[field_name] = (reverse_relations[field_name], value)
-                    continue
-
-                if not hasattr(model, field_name):
-                    continue
-
-                try:
-                    field = model._meta.get_field(field_name)
-                except Exception:
-                    # Handle properties and methods
-                    regular_fields[field_name] = value
-                    continue
-
-                if isinstance(field, (models.ForeignKey, models.OneToOneField)):
-                    field_attname = getattr(field, "attname", field.name)
-                    is_attname_input = field_name == field_attname and field_name != field.name
-                    if is_attname_input and not isinstance(value, dict):
-                        regular_fields[field_name] = self._coerce_pk(value)
-                    else:
-                        nested_fields[field_name] = (field, value)
-                elif isinstance(field, models.ManyToManyField):
-                    m2m_fields[field_name] = (field, value)
-                else:
-                    regular_fields[field_name] = value
+            regular_fields, nested_fields, m2m_fields, reverse_fields = (
+                self._categorize_input_fields(
+                    model,
+                    processed_input,
+                    info=info,
+                    user=user,
+                    allow_self_created_by=True,
+                    parent_field=parent_field,
+                )
+            )
+            if parent_instance is not None and parent_field:
+                regular_fields[parent_field] = parent_instance
 
             # Handle foreign key relationships first
             self._handle_create_foreign_keys(
                 model, nested_fields, regular_fields, info
             )
-            user = getattr(getattr(info, "context", None), "user", None)
             if user is not None:
+                if (
+                    "created_by" not in regular_fields
+                    and "created_by" not in nested_fields
+                    and "requested_by" not in regular_fields
+                    and "requested_by" not in nested_fields
+                ):
+                    regular_fields = auto_populate_created_by(
+                        regular_fields, model, user=user
+                    )
                 regular_fields = apply_restricted_field_defaults(
                     regular_fields, model, user=user
                 )
@@ -129,14 +119,10 @@ class NestedCreateMixin:
 
             return instance
 
-        except ValidationError as e:
-            # Preserve field-specific errors so mutation can map them to fields
-            raise e
+        except (ValidationError, PermissionDenied):
+            raise
         except IntegrityError as e:
             self._handle_integrity_error(model, e, operation="create")
-        except Exception as e:
-            # Wrap non-validation exceptions with context
-            raise ValidationError(f"Failed to create {model.__name__}: {str(e)}")
 
     def _handle_create_foreign_keys(
         self,
@@ -154,7 +140,9 @@ class NestedCreateMixin:
                 continue
                  
             if "connect" in value:
-                self._assert_relation_operation_allowed(model, field_name, "connect")
+                self._assert_relation_operation_allowed(
+                    model, field_name, "connect", info=info
+                )
                 pk_value = self._coerce_pk(value["connect"])
                 try:
                     related_queryset = self._get_tenant_queryset(
@@ -175,14 +163,18 @@ class NestedCreateMixin:
                         }
                     )
             elif "create" in value:
-                self._assert_relation_operation_allowed(model, field_name, "create")
+                self._assert_relation_operation_allowed(
+                    model, field_name, "create", info=info
+                )
                 create_data = value["create"]
                 related_instance = self.handle_nested_create(
                     field.related_model, create_data, info=info
                 )
                 regular_fields[field_name] = related_instance
             elif "update" in value:
-                self._assert_relation_operation_allowed(model, field_name, "update")
+                self._assert_relation_operation_allowed(
+                    model, field_name, "update", info=info
+                )
                 # Update existing and link
                 update_payload = value["update"]
                 if "id" not in update_payload:
@@ -202,10 +194,14 @@ class NestedCreateMixin:
                         {field_name: "Object not found for update."}
                     )
             elif "disconnect" in value:
-                self._assert_relation_operation_allowed(model, field_name, "disconnect")
+                self._assert_relation_operation_allowed(
+                    model, field_name, "disconnect", info=info
+                )
                 regular_fields[field_name] = None
             elif "set" in value:
-                self._assert_relation_operation_allowed(model, field_name, "set")
+                self._assert_relation_operation_allowed(
+                    model, field_name, "set", info=info
+                )
                 set_value = value.get("set")
                 if set_value in (None, ""):
                     regular_fields[field_name] = None

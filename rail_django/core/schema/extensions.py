@@ -130,13 +130,15 @@ class ExtensionsMixin:
             if not disable_security:
                 mutations_to_add = {
                     "login": LoginMutation.Field(),
-                    "register": RegisterMutation.Field(),
                     "refresh_token": RefreshTokenMutation.Field(),
                     "logout": LogoutMutation.Field(),
                     "verify_mfa_login": VerifyMFALoginMutation.Field(),
                     "revoke_session": RevokeSessionMutation.Field(),
                     "revoke_all_sessions": RevokeAllSessionsMutation.Field(),
                 }
+
+                if self.settings.enable_registration:
+                    mutations_to_add["register"] = RegisterMutation.Field()
 
                 # Integrate MFA mutations
                 try:
@@ -341,7 +343,10 @@ class ExtensionsMixin:
 
         return None
 
-    def rebuild_schema(self) -> None:
+    def rebuild_schema(
+        self,
+        model_list: Optional[list[type[models.Model]]] = None,
+    ) -> None:
         """
         Rebuilds the entire GraphQL schema.
 
@@ -380,7 +385,9 @@ class ExtensionsMixin:
                     pass
 
                 # Discover models
-                discovered_models = self._discover_models()
+                discovered_models = (
+                    list(model_list) if model_list is not None else self._discover_models()
+                )
                 self._registered_models = set(discovered_models)
                 logger.info(
                     f"Discovered {len(discovered_models)} models for "
@@ -461,21 +468,17 @@ class ExtensionsMixin:
                 mutation_type = self._create_mutation_type(all_mutations)
                 subscription_type = self._create_subscription_type()
 
-                # Setup security middleware
-                middleware = []
+                # Setup middleware stack aligned with DEFAULT_MIDDLEWARE
                 try:
-                    from ...extensions.rate_limiting import GraphQLSecurityMiddleware
+                    from ..middleware.stack import get_middleware_stack
 
-                    middleware.append(GraphQLSecurityMiddleware())
-                    logger.info(
-                        f"Security middleware integrated into "
-                        f"schema '{self.schema_name}'"
-                    )
-                except ImportError as e:
+                    middleware = list(get_middleware_stack(self.schema_name))
+                except Exception as e:
                     logger.warning(
-                        f"Could not import security middleware for "
+                        f"Could not resolve middleware stack for "
                         f"schema '{self.schema_name}': {e}"
                     )
+                    middleware = []
 
                 # Create the schema
                 self._schema = graphene.Schema(

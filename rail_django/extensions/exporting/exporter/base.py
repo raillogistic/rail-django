@@ -11,6 +11,7 @@ from typing import Any, Iterable, Optional, Union
 from django.apps import apps
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models
+from django.db.models import Prefetch
 from django.db.models.fields.related import ForeignKey, ManyToManyField, OneToOneField
 from django.db.models.fields.reverse_related import (
     ManyToManyRel,
@@ -76,7 +77,10 @@ class ModelExporterBase:
         self.model = self._load_model()
         self.request = request
         self._accessor_paths: dict[str, str] = {}
-        self._visible_pks: dict[type, Optional[set[Any]]] = {}
+        # Per linked model: None (no rule), a set of visible keys, or the scoped
+        # queryset when that set would be too big to hold.
+        self._visible_pks: dict[type, Any] = {}
+        self._visible_checked: dict[tuple[type, Any], bool] = {}
         self.logger = logging.getLogger(__name__)
 
         # Settings
@@ -169,6 +173,8 @@ class ModelExporterBase:
             "list", queryset, info
         )
 
+    _VISIBLE_SET_LIMIT = 100_000
+
     def _visible_or_none(self, value: Any) -> Any:
         """Hide a related row that the requesting user cannot list."""
         if self.request is None or not isinstance(value, models.Model):
@@ -177,12 +183,25 @@ class ModelExporterBase:
         if model not in self._visible_pks:
             rows = model._default_manager.all()
             scoped = self._scope_queryset(rows)
-            # shortcut: holds every visible key in memory, use scoped prefetches past ~1M rows.
-            self._visible_pks[model] = (
-                None if scoped is rows else set(scoped.values_list("pk", flat=True))
-            )
+            if scoped is rows:
+                self._visible_pks[model] = None
+            else:
+                # One query for the whole export; past the limit, one per linked row.
+                pks = list(
+                    scoped.values_list("pk", flat=True)[: self._VISIBLE_SET_LIMIT + 1]
+                )
+                self._visible_pks[model] = (
+                    set(pks) if len(pks) <= self._VISIBLE_SET_LIMIT else scoped
+                )
         visible = self._visible_pks[model]
-        return value if visible is None or value.pk in visible else None
+        if visible is None:
+            return value
+        if isinstance(visible, set):
+            return value if value.pk in visible else None
+        key = (model, value.pk)
+        if key not in self._visible_checked:
+            self._visible_checked[key] = visible.filter(pk=value.pk).exists()
+        return value if self._visible_checked[key] else None
 
     @staticmethod
     def _to_snake_case(value: str) -> str:
@@ -382,15 +401,39 @@ class ModelExporterBase:
             "prefetch_related": sorted(prefetch_related),
         }
 
+    def _resolve_target_model(self, path: str) -> Optional[type[models.Model]]:
+        current = self.model
+        for segment in path.split("__"):
+            try:
+                field = current._meta.get_field(segment)
+                related = getattr(field, "related_model", None)
+                if related is None:
+                    return None
+                current = related
+            except Exception:
+                return None
+        return current
+
     def _apply_related_optimizations(
         self, queryset: models.QuerySet, accessors: Iterable[str]
     ) -> models.QuerySet:
-        """Apply select_related/prefetch_related based on accessors."""
+        """Apply select_related/prefetch_related with tenant/list scoping on to-many relations."""
         related_paths = self._collect_related_paths(accessors)
         if related_paths["select_related"]:
             queryset = queryset.select_related(*related_paths["select_related"])
         if related_paths["prefetch_related"]:
-            queryset = queryset.prefetch_related(*related_paths["prefetch_related"])
+            prefetch_specs: list[Any] = []
+            for path in related_paths["prefetch_related"]:
+                if self.request is not None:
+                    rel_model = self._resolve_target_model(path)
+                    if rel_model is not None:
+                        base_rel_qs = rel_model._default_manager.all()
+                        scoped_rel_qs = self._scope_queryset(base_rel_qs)
+                        if scoped_rel_qs is not base_rel_qs:
+                            prefetch_specs.append(Prefetch(path, queryset=scoped_rel_qs))
+                            continue
+                prefetch_specs.append(path)
+            queryset = queryset.prefetch_related(*prefetch_specs)
         return queryset
 
     def parse_field_config(

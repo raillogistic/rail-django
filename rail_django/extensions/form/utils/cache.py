@@ -38,9 +38,13 @@ def _make_cache_key(
     user_id: Optional[str] = None,
     object_id: Optional[str] = None,
     mode: Optional[str] = None,
+    schema_name: str = "default",
+    tenant_id: Optional[str] = None,
 ) -> str:
     version = get_form_version(app, model)
-    key = f"form:{version}:{app}:{model}"
+    schema_scope = short_hash(str(schema_name or "default"), length=8)
+    tenant_scope = short_hash(str(tenant_id), length=8) if tenant_id else "global"
+    key = f"form:{version}:{schema_scope}:{tenant_scope}:{app}:{model}"
     if object_id:
         key = f"{key}:obj:{object_id}"
     if user_id:
@@ -58,10 +62,20 @@ def get_cached_config(
     user_id: Optional[str] = None,
     object_id: Optional[str] = None,
     mode: Optional[str] = None,
+    schema_name: str = "default",
+    tenant_id: Optional[str] = None,
 ) -> Optional[dict[str, Any]]:
     if not _is_cache_enabled():
         return None
-    key = _make_cache_key(app, model, user_id=user_id, object_id=object_id, mode=mode)
+    key = _make_cache_key(
+        app,
+        model,
+        user_id=user_id,
+        object_id=object_id,
+        mode=mode,
+        schema_name=schema_name,
+        tenant_id=tenant_id,
+    )
     return cache.get(key)
 
 
@@ -73,13 +87,23 @@ def set_cached_config(
     user_id: Optional[str] = None,
     object_id: Optional[str] = None,
     mode: Optional[str] = None,
+    schema_name: str = "default",
+    tenant_id: Optional[str] = None,
 ) -> None:
     if not _is_cache_enabled():
         return
     ttl_seconds = int(get_form_settings().cache_ttl_seconds)
     if ttl_seconds <= 0:
         return
-    key = _make_cache_key(app, model, user_id=user_id, object_id=object_id, mode=mode)
+    key = _make_cache_key(
+        app,
+        model,
+        user_id=user_id,
+        object_id=object_id,
+        mode=mode,
+        schema_name=schema_name,
+        tenant_id=tenant_id,
+    )
     cache.set(key, data, timeout=ttl_seconds)
 
 

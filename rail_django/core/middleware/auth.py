@@ -21,6 +21,7 @@ from ..exceptions import ValidationError as GraphQLValidationError
 from ...config_proxy import get_setting
 from ...security import security, EventType, Outcome
 from ...security.anomaly.detector import get_anomaly_detector
+from ...utils.network import get_client_ip
 from ...security.field_permissions import (
     FieldAccessLevel,
     FieldContext,
@@ -62,12 +63,25 @@ class AuthenticationMiddleware(BaseMiddleware):
         if not self.settings.enable_authentication_middleware:
             return next_resolver(root, info, **kwargs)
 
-        # Check if IP is blocked
+        # Check if IP is blocked once per request at the root resolver
         request = getattr(info.context, "request", None) or info.context
-        if request and hasattr(request, "META"):
-            client_ip = request.META.get("REMOTE_ADDR", "unknown")
-            detector = get_anomaly_detector()
-            if detector.is_ip_blocked(client_ip):
+        if (
+            request
+            and hasattr(request, "META")
+            and not getattr(request, "_rail_ip_block_checked", False)
+        ):
+            try:
+                setattr(request, "_rail_ip_block_checked", True)
+            except Exception:
+                pass
+            try:
+                client_ip = get_client_ip(request, default="unknown") or "unknown"
+                detector = get_anomaly_detector()
+                is_blocked = bool(detector.is_ip_blocked(client_ip))
+            except Exception as exc:
+                logger.warning("Anomaly IP blocklist check failed: %s", exc)
+                is_blocked = False
+            if is_blocked:
                 security.emit(
                     EventType.AUTH_TOKEN_INVALID,
                     request=request,
@@ -76,10 +90,12 @@ class AuthenticationMiddleware(BaseMiddleware):
                 )
                 raise GraphQLError("Access denied")
 
-        # Authenticate user if not already done
-        if not hasattr(info.context, 'user'):
+        # Authenticate user if missing or unauthenticated
+        existing_user = getattr(info.context, "user", None)
+        if existing_user is None or not getattr(existing_user, "is_authenticated", False):
             user = self.auth_manager.authenticate_user(info.context)
-            info.context.user = user
+            if user is not None:
+                info.context.user = user
 
         return next_resolver(root, info, **kwargs)
 
@@ -221,7 +237,17 @@ class FieldPermissionMiddleware(BaseMiddleware):
                 return None
 
             if model_field.is_relation:
-                return None if model_field.null else result
+                if model_field.null:
+                    return None
+                logger.warning(
+                    "Non-null relation '%s.%s' resolved with FieldVisibility.MASKED; "
+                    "denying access instead of exposing unmasked object.",
+                    model_class.__name__,
+                    field_name,
+                )
+                raise GraphQLError(
+                    f"Access denied for masked relation field '{model_class.__name__}.{field_name}'."
+                )
             if isinstance(
                 model_field,
                 (
@@ -334,20 +360,54 @@ class FieldPermissionMiddleware(BaseMiddleware):
         return None
 
     @staticmethod
+    def _scoped_queryset_for_middleware(
+        model_class: type[models.Model],
+        info: Any = None,
+        schema_name: Optional[str] = None,
+    ) -> models.QuerySet:
+        queryset = model_class.objects.all()
+        if info is None:
+            return queryset
+        try:
+            from ...extensions.multitenancy import apply_tenant_queryset
+        except ImportError:
+            return queryset
+        resolved_schema = schema_name or getattr(
+            getattr(info, "context", None), "schema_name", None
+        )
+        return apply_tenant_queryset(
+            queryset,
+            info,
+            model_class,
+            schema_name=resolved_schema,
+            operation="update",
+        )
+
+    @staticmethod
     def _resolve_instance(
-        model_class: type[models.Model], object_id: Any
+        model_class: type[models.Model],
+        object_id: Any,
+        info: Any = None,
+        schema_name: Optional[str] = None,
     ) -> Optional[models.Model]:
-        """Resolve a model instance by ID."""
+        """Resolve a model instance by ID, scoped by active tenant when available."""
         if object_id is None:
             return None
+        queryset = FieldPermissionMiddleware._scoped_queryset_for_middleware(
+            model_class, info=info, schema_name=schema_name
+        )
         try:
-            return model_class.objects.get(pk=object_id)
+            return queryset.get(pk=object_id)
+        except GraphQLError:
+            raise
         except Exception:
             try:
                 from graphql_relay import from_global_id
 
-                decoded_type, decoded_id = from_global_id(str(object_id))
-                return model_class.objects.get(pk=decoded_id)
+                _decoded_type, decoded_id = from_global_id(str(object_id))
+                return queryset.get(pk=decoded_id)
+            except GraphQLError:
+                raise
             except Exception:
                 return None
 
@@ -447,31 +507,128 @@ class FieldPermissionMiddleware(BaseMiddleware):
         request_context = {"request": getattr(info, "context", None)}
         disallowed_fields: list[str] = []
         updated_kwargs = dict(kwargs)
+        schema_name = self.schema_name or getattr(
+            getattr(info, "context", None), "schema_name", None
+        )
+
+        def _check_nested_value(
+            value: Any, related_model: type[models.Model], parent_op: str
+        ) -> Any:
+            if value is None:
+                return None
+            if isinstance(value, list):
+                checked_items = []
+                for item in value:
+                    norm = self._normalize_payload(item)
+                    if isinstance(norm, dict):
+                        nested_id = (
+                            norm.get("id") or norm.get("pk") or norm.get("object_id")
+                        )
+                        sub_op = "update" if nested_id is not None else "create"
+                        checked_items.append(
+                            _check_payload(
+                                norm,
+                                model_class=related_model,
+                                object_id=nested_id,
+                                sub_operation=sub_op,
+                            )
+                        )
+                    else:
+                        checked_items.append(item)
+                return checked_items
+
+            norm_dict = self._normalize_payload(value)
+            if not isinstance(norm_dict, dict):
+                return value
+
+            has_unified_op = any(k in norm_dict for k in ("create", "update", "set"))
+            if has_unified_op:
+                out_dict = dict(norm_dict)
+                for op_key in ("create", "update", "set"):
+                    if op_key not in out_dict:
+                        continue
+                    op_val = out_dict[op_key]
+                    sub_op = op_key if op_key in ("create", "update") else parent_op
+                    if isinstance(op_val, list):
+                        new_list = []
+                        for item in op_val:
+                            item_norm = self._normalize_payload(item)
+                            if isinstance(item_norm, dict):
+                                nid = (
+                                    item_norm.get("id")
+                                    or item_norm.get("pk")
+                                    or item_norm.get("object_id")
+                                )
+                                new_list.append(
+                                    _check_payload(
+                                        item_norm,
+                                        model_class=related_model,
+                                        object_id=nid,
+                                        sub_operation=sub_op,
+                                    )
+                                )
+                            else:
+                                new_list.append(item)
+                        out_dict[op_key] = new_list
+                    else:
+                        item_norm = self._normalize_payload(op_val)
+                        if isinstance(item_norm, dict):
+                            nid = (
+                                item_norm.get("id")
+                                or item_norm.get("pk")
+                                or item_norm.get("object_id")
+                            )
+                            out_dict[op_key] = _check_payload(
+                                item_norm,
+                                model_class=related_model,
+                                object_id=nid,
+                                sub_operation=sub_op,
+                            )
+                return out_dict
+
+            if not set(norm_dict.keys()).issubset({"connect", "disconnect", "set"}):
+                nested_id = (
+                    norm_dict.get("id")
+                    or norm_dict.get("pk")
+                    or norm_dict.get("object_id")
+                )
+                sub_op = "update" if nested_id is not None else "create"
+                return _check_payload(
+                    norm_dict,
+                    model_class=related_model,
+                    object_id=nested_id,
+                    sub_operation=sub_op,
+                )
+            return value
 
         def _check_payload(
             payload: Any,
             *,
             model_class: type[models.Model],
             object_id: Any = None,
+            sub_operation: Optional[str] = None,
+            prefetched_instance: Optional[models.Model] = None,
         ) -> Any:
             payload_dict = self._normalize_payload(payload)
             if payload_dict is None:
                 return payload
-            target_payload = (
-                payload_dict.get("data")
-                if isinstance(payload_dict.get("data"), dict)
-                else payload_dict
-            )
-            # Ensure we are working with a real dict to avoid AttrDict attribute collisions
-            if not isinstance(target_payload, dict) or type(target_payload) is not dict:
+            payload_out = dict(payload_dict)
+            uses_data_wrapper = isinstance(payload_out.get("data"), dict)
+            raw_target = payload_out.get("data") if uses_data_wrapper else payload_out
+            if not isinstance(raw_target, dict) or type(raw_target) is not dict:
                 try:
-                    target_payload = dict(target_payload)
+                    target_payload = dict(raw_target)
                 except Exception:
-                    pass
+                    target_payload = dict(raw_target or {})
+            else:
+                target_payload = dict(raw_target)
 
-            instance = None
-            if object_id is not None:
-                instance = self._resolve_instance(model_class, object_id)
+            effective_op = sub_operation or operation
+            instance = prefetched_instance
+            if instance is None and object_id is not None:
+                instance = self._resolve_instance(
+                    model_class, object_id, info=info, schema_name=schema_name
+                )
             blocked = []
             for field_name in list(target_payload.keys()):
                 if field_name in {"id", "pk", "object_id"}:
@@ -483,7 +640,7 @@ class FieldPermissionMiddleware(BaseMiddleware):
                     user=user,
                     instance=instance,
                     field_name=base_field,
-                    operation_type=operation,
+                    operation_type=effective_op,
                     model_class=model_class,
                     request_context=request_context,
                 )
@@ -511,20 +668,15 @@ class FieldPermissionMiddleware(BaseMiddleware):
                 )
                 if related_model is None:
                     continue
-                for nested_payload in self._iter_nested_payloads(value):
-                    nested_dict = self._normalize_payload(nested_payload)
-                    if not isinstance(nested_dict, dict):
-                        continue
-                    nested_id = (
-                        nested_dict.get("id")
-                        or nested_dict.get("pk")
-                        or nested_dict.get("object_id")
-                    )
-                    _check_payload(
-                        nested_dict,
-                        model_class=related_model,
-                        object_id=nested_id,
-                    )
+                checked_value = _check_nested_value(value, related_model, effective_op)
+                if self.input_mode == "strip":
+                    target_payload[field_name] = checked_value
+
+            if self.input_mode == "strip":
+                if uses_data_wrapper:
+                    payload_out["data"] = target_payload
+                    return payload_out
+                return target_payload
             return payload_dict
 
         if "input" in updated_kwargs:
@@ -536,6 +688,37 @@ class FieldPermissionMiddleware(BaseMiddleware):
             )
 
         if "inputs" in updated_kwargs and isinstance(updated_kwargs["inputs"], list):
+            # Batch-prefetch instances for bulk updates to avoid N+1 DB lookups
+            bulk_pks = []
+            for payload in updated_kwargs["inputs"]:
+                pdict = self._normalize_payload(payload) or {}
+                oid = pdict.get("id") or pdict.get("pk") or pdict.get("object_id")
+                if oid is not None:
+                    bulk_pks.append(oid)
+            prefetched_map: dict[str, models.Model] = {}
+            if bulk_pks:
+                scoped_qs = self._scoped_queryset_for_middleware(
+                    model_class, info=info, schema_name=schema_name
+                )
+                decoded_pks = []
+                for oid in bulk_pks:
+                    try:
+                        decoded_pks.append(model_class._meta.pk.to_python(oid))
+                    except Exception:
+                        try:
+                            from graphql_relay import from_global_id
+
+                            _t, did = from_global_id(str(oid))
+                            decoded_pks.append(model_class._meta.pk.to_python(did))
+                        except Exception:
+                            pass
+                if decoded_pks:
+                    try:
+                        for pk_val, obj in scoped_qs.in_bulk(decoded_pks).items():
+                            prefetched_map[str(pk_val)] = obj
+                    except Exception:
+                        prefetched_map = {}
+
             sanitized_inputs = []
             for payload in updated_kwargs["inputs"]:
                 payload_dict = self._normalize_payload(payload) or {}
@@ -544,11 +727,17 @@ class FieldPermissionMiddleware(BaseMiddleware):
                     or payload_dict.get("pk")
                     or payload_dict.get("object_id")
                 )
+                prefetched_inst = (
+                    prefetched_map.get(str(object_id))
+                    if object_id is not None
+                    else None
+                )
                 sanitized_inputs.append(
                     _check_payload(
                         payload,
                         model_class=model_class,
                         object_id=object_id,
+                        prefetched_instance=prefetched_inst,
                     )
                 )
             updated_kwargs["inputs"] = sanitized_inputs

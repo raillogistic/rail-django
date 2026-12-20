@@ -61,6 +61,7 @@ class ClamAVScanner:
         self.clamd_socket = getattr(settings, 'CLAMD_SOCKET', None)
         self.use_clamd = getattr(settings, 'USE_CLAMD', True)
         self.timeout = getattr(settings, 'VIRUS_SCAN_TIMEOUT', 30)
+        self._scanner_version: Optional[str] = None
 
         # Vérification de la disponibilité de ClamAV
         if not self._check_clamav_available():
@@ -102,8 +103,12 @@ class ClamAVScanner:
         Returns:
             Optional[str]: Version du scanner ou None
         """
+        if self._scanner_version is not None:
+            return self._scanner_version
         try:
             cmd = ['clamdscan', '--version'] if self.use_clamd else [self.clamav_path, '--version']
+            if self.use_clamd and self.clamd_socket:
+                cmd.extend(['--socket', str(self.clamd_socket)])
             result = subprocess.run(
                 cmd,
                 capture_output=True,
@@ -111,7 +116,8 @@ class ClamAVScanner:
                 timeout=5
             )
             if result.returncode == 0:
-                return result.stdout.strip().split('\n')[0]
+                self._scanner_version = result.stdout.strip().split('\n')[0]
+                return self._scanner_version
         except Exception:
             pass
         return None
@@ -135,9 +141,13 @@ class ClamAVScanner:
 
         try:
             if self.use_clamd:
-                cmd = ['clamdscan', '--no-summary', file_path]
+                # The daemon runs as another user and cannot open our temporary file itself.
+                cmd = ['clamdscan', '--no-summary', '--fdpass']
+                if self.clamd_socket:
+                    cmd.extend(['--socket', str(self.clamd_socket)])
+                cmd.extend(['--', file_path])
             else:
-                cmd = [self.clamav_path, '--no-summary', file_path]
+                cmd = [self.clamav_path, '--no-summary', '--', file_path]
 
             result = subprocess.run(
                 cmd,
@@ -197,24 +207,22 @@ class ClamAVScanner:
         Returns:
             ScanResult: Résultat du scan
         """
-        # Création d'un fichier temporaire pour le scan
-        with tempfile.NamedTemporaryFile(delete=False) as temp_file:
-            try:
-                # Écriture du contenu dans le fichier temporaire
+        temp_path: Optional[str] = None
+        try:
+            with tempfile.NamedTemporaryFile(delete=False) as temp_file:
+                temp_path = temp_file.name
                 file.seek(0)
                 for chunk in file.chunks():
                     temp_file.write(chunk)
                 file.seek(0)
-
                 temp_file.flush()
 
-                # Scan du fichier temporaire
-                return self.scan_file(temp_file.name)
-
-            finally:
-                # Nettoyage du fichier temporaire
+            # Close file handle before ClamAV scan / unlink for Windows compatibility.
+            return self.scan_file(temp_path)
+        finally:
+            if temp_path:
                 try:
-                    os.unlink(temp_file.name)
+                    os.unlink(temp_path)
                 except OSError:
                     pass
 
@@ -288,7 +296,7 @@ class VirusScanner:
 
     def __init__(self, settings: GraphQLAutoConfig):
         self.settings = settings
-        self.enabled = getattr(settings, 'VIRUS_SCANNING_ENABLED', True)
+        self.enabled = getattr(settings, 'VIRUS_SCANNING_ENABLED', False)
         self.scanner_type = getattr(settings, 'VIRUS_SCANNER_TYPE', 'clamav')
         self.quarantine_path = getattr(settings, 'QUARANTINE_PATH', None)
 
@@ -363,17 +371,19 @@ class VirusScanner:
             return
 
         try:
+            import uuid
+            from ..utils.sanitization import sanitize_filename
+
             # Création du répertoire de quarantaine si nécessaire
-            quarantine_dir = Path(self.quarantine_path)
+            quarantine_dir = Path(self.quarantine_path).resolve()
             quarantine_dir.mkdir(parents=True, exist_ok=True)
 
-            # Génération d'un nom unique pour le fichier en quarantaine
+            # Génération d'un nom unique et sécurisé pour le fichier en quarantaine
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-            file_hash = short_hash(file.read(), length=8)
-            file.seek(0)
-
-            quarantine_filename = f"{timestamp}_{file_hash}_{file.name}"
-            quarantine_path = quarantine_dir / quarantine_filename
+            safe_original = sanitize_filename(Path(file.name or "upload").name)
+            quarantine_filename = f"{timestamp}_{uuid.uuid4().hex[:12]}_{safe_original}"
+            quarantine_path = (quarantine_dir / quarantine_filename).resolve()
+            quarantine_path.relative_to(quarantine_dir)
 
             # Sauvegarde du fichier en quarantaine
             with open(quarantine_path, 'wb') as qf:
@@ -449,8 +459,13 @@ class VirusScanner:
             bool: True si la suppression a réussi
         """
         try:
-            file_path = Path(quarantine_path)
-            metadata_path = file_path.with_suffix('.metadata')
+            if not self.quarantine_path:
+                return False
+            quarantine_dir = Path(self.quarantine_path).resolve()
+            file_path = Path(quarantine_path).resolve()
+            file_path.relative_to(quarantine_dir)
+            metadata_path = file_path.with_suffix('.metadata').resolve()
+            metadata_path.relative_to(quarantine_dir)
 
             # Suppression du fichier et de ses métadonnées
             if file_path.exists():
@@ -458,7 +473,7 @@ class VirusScanner:
             if metadata_path.exists():
                 metadata_path.unlink()
 
-            logger.info(f"Fichier en quarantaine supprimé: {quarantine_path}")
+            logger.info(f"Fichier en quarantaine supprimé: {file_path.name}")
             return True
 
         except Exception as e:

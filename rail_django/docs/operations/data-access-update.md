@@ -27,6 +27,47 @@ Behavior changes to check when you upgrade.
   users who may not write the field get the fallback value.
 - On PostgreSQL, updates and model actions lock the row first.
 
+## Login and sessions
+
+- Logout, password change and deactivation end sessions on the server. After changing
+  a password, the user must log in again on every device.
+- `JWT_USER_CACHE_TIMEOUT` is gone: the user is read from the database per request.
+- With several workers, set `RAIL_DJANGO_SHARED_CACHE` (see
+  [authentication](../security/authentication.md#several-web-workers)).
+- Every `login` and `verifyMfaLogin` in a request counts towards the login limit. A
+  refusal is a GraphQL error with code `RATE_LIMITED`, no longer an HTTP 429.
+
+## Imports and forms
+
+- Importing needs the add or change permission; viewing or being staff is not enough.
+  Rows follow the same rules as the create and update mutations.
+- Values are checked against the model: choices, length, format, existing relation.
+- `formData` and `modelFormInitialData` need read access to the record. Fields the
+  user sees hidden or masked are left out.
+
+## Files
+
+- `/api/v1/media/` serves a file only to users who may read the record holding it.
+  Files no record holds are limited to superusers.
+- Only images, PDF and plain text open in the browser; the rest is downloaded.
+
+## Reporting
+
+- Filters written in a dataset or a metric apply to any field. An invalid one is an
+  error; it used to be ignored.
+- Metrics on different relations no longer multiply each other, so some totals go
+  down to their correct value.
+- Python sources must be listed in `RAIL_DJANGO_REPORTING["python_callables"]`.
+- Reporting roles inherit upwards (viewer, author, admin). Only administrators may
+  use the generated `ReportingDataset` mutations; authors use the studio.
+
+## Other
+
+- `persisted_query_settings.enforce_allowlist` now also refuses queries sent without
+  a hash, on every transport. An empty allowlist refuses everything.
+- The `saveTableView` and `scheduleTableExport` mutations are removed: saved views
+  could not be read back and exports were never produced.
+
 ## Roles
 
 - Syncing roles to Django groups only adds permissions. To take a permission away

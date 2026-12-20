@@ -24,6 +24,11 @@ class RegistrationMixin:
     methods for dynamically registering and unregistering apps and models.
     """
 
+    def _invalidate_model_validation_cache(self) -> None:
+        self._model_validation_cache.clear()
+        self._validation_settings_key = None
+        self._cached_validation_settings = None
+
     def register_app(self, app_label: str) -> None:
         """
         Registers a Django app for schema generation.
@@ -31,13 +36,15 @@ class RegistrationMixin:
         Args:
             app_label: Django app label to register
         """
-        if app_label in self.settings.excluded_apps:
-            self.settings.excluded_apps.remove(app_label)
-            self.rebuild_schema()
-            logger.info(
-                f"App '{app_label}' registered for schema "
-                f"'{self.schema_name}' generation"
-            )
+        with self._lock:
+            if app_label in self.settings.excluded_apps:
+                self.settings.excluded_apps.remove(app_label)
+                self._invalidate_model_validation_cache()
+                self.rebuild_schema()
+                logger.info(
+                    f"App '{app_label}' registered for schema "
+                    f"'{self.schema_name}' generation"
+                )
 
     def unregister_app(self, app_label: str) -> None:
         """
@@ -46,13 +53,15 @@ class RegistrationMixin:
         Args:
             app_label: Django app label to unregister
         """
-        if app_label not in self.settings.excluded_apps:
-            self.settings.excluded_apps.append(app_label)
-            self.rebuild_schema()
-            logger.info(
-                f"App '{app_label}' unregistered from schema "
-                f"'{self.schema_name}' generation"
-            )
+        with self._lock:
+            if app_label not in self.settings.excluded_apps:
+                self.settings.excluded_apps.append(app_label)
+                self._invalidate_model_validation_cache()
+                self.rebuild_schema()
+                logger.info(
+                    f"App '{app_label}' unregistered from schema "
+                    f"'{self.schema_name}' generation"
+                )
 
     def register_model(self, model: Union[type[models.Model], str]) -> None:
         """
@@ -62,13 +71,15 @@ class RegistrationMixin:
             model: Django model class or model name to register
         """
         model_identifier = model.__name__ if isinstance(model, type) else model
-        if model_identifier in self.settings.excluded_models:
-            self.settings.excluded_models.remove(model_identifier)
-            self.rebuild_schema()
-            logger.info(
-                f"Model '{model_identifier}' registered for schema "
-                f"'{self.schema_name}' generation"
-            )
+        with self._lock:
+            if model_identifier in self.settings.excluded_models:
+                self.settings.excluded_models.remove(model_identifier)
+                self._invalidate_model_validation_cache()
+                self.rebuild_schema()
+                logger.info(
+                    f"Model '{model_identifier}' registered for schema "
+                    f"'{self.schema_name}' generation"
+                )
 
     def unregister_model(self, model: Union[type[models.Model], str]) -> None:
         """
@@ -78,13 +89,15 @@ class RegistrationMixin:
             model: Django model class or model name to unregister
         """
         model_identifier = model.__name__ if isinstance(model, type) else model
-        if model_identifier not in self.settings.excluded_models:
-            self.settings.excluded_models.append(model_identifier)
-            self.rebuild_schema()
-            logger.info(
-                f"Model '{model_identifier}' unregistered from schema "
-                f"'{self.schema_name}' generation"
-            )
+        with self._lock:
+            if model_identifier not in self.settings.excluded_models:
+                self.settings.excluded_models.append(model_identifier)
+                self._invalidate_model_validation_cache()
+                self.rebuild_schema()
+                logger.info(
+                    f"Model '{model_identifier}' unregistered from schema "
+                    f"'{self.schema_name}' generation"
+                )
 
     def register_mutation(self, mutation_class: type[graphene.Mutation], name: Optional[str] = None) -> None:
         """

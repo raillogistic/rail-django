@@ -5,15 +5,16 @@ Bulk mutation builders.
 from typing import Any, Dict, List, Type
 
 import graphene
-from django.core.exceptions import ValidationError
+from django.core.exceptions import PermissionDenied, ValidationError
 from django.db import IntegrityError, models, transaction
 
 from ...core.exceptions import GraphQLAutoError
 from ...core.meta import get_model_graphql_meta
+from ..pipeline.steps.permissions import check_abac_permission
 from ..pipeline.utils import (
+    auto_populate_created_by,
     decode_global_id,
     filter_read_only_fields,
-    lock_row,
     normalize_enum_inputs,
     process_relation_operations,
 )
@@ -24,7 +25,13 @@ from .errors import (
     build_mutation_error,
     build_validation_errors,
 )
-from .utils import sanitize_error_message, _resolve_mutation_output
+from .exceptions import MutationError as MutationException
+from .limits import _get_nested_validation_limits, _validate_nested_limits
+from .utils import (
+    _resolve_mutation_output,
+    check_bulk_size_limit,
+    sanitize_error_message,
+)
 from .methods import _wrap_with_audit
 
 
@@ -40,6 +47,35 @@ def _prepare_input(
     input_data = normalize_enum_inputs(input_data, model)
     input_data = process_relation_operations(input_data, model)
     return filter_read_only_fields(input_data, graphql_meta, model)
+
+
+def _enforce_bulk_abac(
+    info: graphene.ResolveInfo,
+    model: type[models.Model],
+    operation: str,
+    *,
+    instance: Any = None,
+    schema_name: str | None = None,
+) -> None:
+    context = getattr(info, "context", None)
+    user = getattr(context, "user", None)
+    codename_prefix = operation.replace("bulk_", "")
+    codename = {"create": "add", "update": "change", "delete": "delete"}.get(
+        codename_prefix, codename_prefix
+    )
+    perm_name = f"{model._meta.app_label}.{codename}_{model._meta.model_name}"
+    denial = check_abac_permission(
+        user,
+        model,
+        perm_name,
+        operation,
+        instance=instance,
+        request=context,
+        info=info,
+        schema_name=schema_name,
+    )
+    if denial:
+        raise PermissionDenied(denial)
 
 
 def generate_bulk_create_mutation(
@@ -72,11 +108,23 @@ def generate_bulk_create_mutation(
             cls, root: Any, info: graphene.ResolveInfo, inputs: list[dict[str, Any]]
         ) -> "BulkCreateMutation":
             try:
+                check_bulk_size_limit(
+                    inputs, getattr(self.settings, "bulk_batch_size", None)
+                )
                 self._enforce_model_permission(
                     info, model, "bulk_create", graphql_meta
                 )
                 graphql_meta.ensure_operation_access("create", info=info)
                 graphql_meta.ensure_operation_access("bulk_create", info=info)
+                _enforce_bulk_abac(
+                    info,
+                    model,
+                    "bulk_create",
+                    schema_name=getattr(self, "schema_name", None),
+                )
+
+                limits = _get_nested_validation_limits(info, self.nested_handler)
+                user = getattr(getattr(info, "context", None), "user", None)
 
                 def _perform_create(info, payload):
                     return self.nested_handler.handle_nested_create(
@@ -87,16 +135,42 @@ def generate_bulk_create_mutation(
                 instances = []
                 for input_data in inputs:
                     input_data = _prepare_input(input_data, model, graphql_meta)
+                    input_data = auto_populate_created_by(input_data, model, user)
                     input_data = self._apply_tenant_input(
                         input_data, info, model, operation="create"
                     )
                     input_data = self.input_validator.validate_and_sanitize(
                         model.__name__, input_data
                     )
+                    limit_errors = _validate_nested_limits(input_data, limits)
+                    if limit_errors:
+                        transaction.set_rollback(True)
+                        return cls(ok=False, objects=[], errors=limit_errors)
                     instance = audited_create(info, input_data)
                     instances.append(instance)
 
                 return cls(ok=True, objects=instances, errors=[])
+
+            except MutationException as exc:
+                transaction.set_rollback(True)
+                return cls(
+                    ok=False,
+                    objects=[],
+                    errors=[
+                        build_mutation_error(
+                            message=str(exc),
+                            field=getattr(exc, "field", None),
+                            code=getattr(exc, "code", None),
+                        )
+                    ],
+                )
+            except PermissionDenied as exc:
+                transaction.set_rollback(True)
+                return cls(
+                    ok=False,
+                    objects=[],
+                    errors=[build_mutation_error(message=str(exc), code="PERMISSION_DENIED")],
+                )
 
             except ValidationError as e:
                 transaction.set_rollback(True)
@@ -175,9 +249,14 @@ def generate_bulk_update_mutation(
             cls, root: Any, info: graphene.ResolveInfo, inputs: list[dict[str, Any]]
         ) -> "BulkUpdateMutation":
             try:
+                check_bulk_size_limit(
+                    inputs, getattr(self.settings, "bulk_batch_size", None)
+                )
                 self._enforce_model_permission(
                     info, model, "bulk_update", graphql_meta
                 )
+                limits = _get_nested_validation_limits(info, self.nested_handler)
+
                 def _perform_update(info, target, payload):
                     return self.nested_handler.handle_nested_update(
                         model, payload, target, info=info
@@ -190,13 +269,19 @@ def generate_bulk_update_mutation(
                         model.objects.all(), info, model, operation="update"
                     )
                     pk = _resolve_lookup_id(input_data["id"])
-                    lock_row(model, pk)
-                    instance = scoped.get(pk=pk)
+                    instance = scoped.select_for_update().get(pk=pk)
                     graphql_meta.ensure_operation_access(
                         "bulk_update", info=info, instance=instance
                     )
                     graphql_meta.ensure_operation_access(
                         "update", info=info, instance=instance
+                    )
+                    _enforce_bulk_abac(
+                        info,
+                        model,
+                        "bulk_update",
+                        instance=instance,
+                        schema_name=getattr(self, "schema_name", None),
                     )
                     update_data = _prepare_input(
                         input_data["data"], model, graphql_meta
@@ -212,10 +297,35 @@ def generate_bulk_update_mutation(
                     update_data = self.input_validator.validate_and_sanitize(
                         model.__name__, update_data
                     )
+                    limit_errors = _validate_nested_limits(update_data, limits)
+                    if limit_errors:
+                        transaction.set_rollback(True)
+                        return cls(ok=False, objects=[], errors=limit_errors)
                     instance = audited_update(info, instance, update_data)
                     instances.append(instance)
 
                 return cls(ok=True, objects=instances, errors=[])
+
+            except MutationException as exc:
+                transaction.set_rollback(True)
+                return cls(
+                    ok=False,
+                    objects=[],
+                    errors=[
+                        build_mutation_error(
+                            message=str(exc),
+                            field=getattr(exc, "field", None),
+                            code=getattr(exc, "code", None),
+                        )
+                    ],
+                )
+            except PermissionDenied as exc:
+                transaction.set_rollback(True)
+                return cls(
+                    ok=False,
+                    objects=[],
+                    errors=[build_mutation_error(message=str(exc), code="PERMISSION_DENIED")],
+                )
 
             except model.DoesNotExist as exc:
                 transaction.set_rollback(True)
@@ -295,24 +405,31 @@ def generate_bulk_delete_mutation(
             cls, root: Any, info: graphene.ResolveInfo, ids: list[str]
         ) -> "BulkDeleteMutation":
             try:
+                check_bulk_size_limit(
+                    ids, getattr(self.settings, "bulk_batch_size", None)
+                )
                 self._enforce_model_permission(
                     info, model, "bulk_delete", graphql_meta
                 )
                 scoped = self._apply_tenant_scope(
                     model.objects.all(), info, model, operation="delete"
                 )
-                normalized_ids = [
-                    (raw_id, _resolve_lookup_id(raw_id))
-                    for raw_id in ids
-                ]
+                unique_pairs = []
+                seen_resolved_ids: set[str] = set()
+                for raw_id in ids:
+                    resolved_id = _resolve_lookup_id(raw_id)
+                    key = str(resolved_id)
+                    if key not in seen_resolved_ids:
+                        seen_resolved_ids.add(key)
+                        unique_pairs.append((raw_id, resolved_id))
                 instances = scoped.filter(
-                    pk__in=[resolved_id for _, resolved_id in normalized_ids]
+                    pk__in=[resolved_id for _, resolved_id in unique_pairs]
                 )
-                if len(instances) != len(ids):
+                if len(instances) != len(unique_pairs):
                     found_ids = set(str(instance.pk) for instance in instances)
                     missing_ids = [
                         str(raw_id)
-                        for raw_id, resolved_id in normalized_ids
+                        for raw_id, resolved_id in unique_pairs
                         if str(resolved_id) not in found_ids
                     ]
                     return cls(
@@ -333,6 +450,13 @@ def generate_bulk_delete_mutation(
                     graphql_meta.ensure_operation_access(
                         "delete", info=info, instance=inst
                     )
+                    _enforce_bulk_abac(
+                        info,
+                        model,
+                        "bulk_delete",
+                        instance=inst,
+                        schema_name=getattr(self, "schema_name", None),
+                    )
 
                 def _perform_delete(info, target):
                     target.delete()
@@ -342,6 +466,31 @@ def generate_bulk_delete_mutation(
                 for inst in deleted_instances:
                     audited_delete(info, inst)
                 return cls(ok=True, objects=deleted_instances, errors=[])
+
+            except MutationException as exc:
+                transaction.set_rollback(True)
+                return cls(
+                    ok=False,
+                    objects=[],
+                    errors=[
+                        build_mutation_error(
+                            message=str(exc),
+                            field=getattr(exc, "field", None),
+                            code=getattr(exc, "code", None),
+                        )
+                    ],
+                )
+            except (GraphQLAutoError, PermissionDenied) as exc:
+                transaction.set_rollback(True)
+                if isinstance(exc, GraphQLAutoError):
+                    return cls(
+                        ok=False, objects=[], errors=build_graphql_auto_errors(exc)
+                    )
+                return cls(
+                    ok=False,
+                    objects=[],
+                    errors=[build_mutation_error(message=str(exc), code="PERMISSION_DENIED")],
+                )
 
             except model.DoesNotExist as exc:
                 transaction.set_rollback(True)

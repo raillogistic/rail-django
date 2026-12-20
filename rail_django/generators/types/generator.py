@@ -82,11 +82,17 @@ class TypeGenerator:
         else:
             self.mutation_settings = mutation_settings
 
+        # Copy class-level mappings onto this instance so per-schema overrides stay isolated
+        self.FIELD_TYPE_MAP = self.FIELD_TYPE_MAP.copy()
+        self.INPUT_FIELD_TYPE_MAP = self.INPUT_FIELD_TYPE_MAP.copy()
+        self.PYTHON_TYPE_MAP = self.PYTHON_TYPE_MAP.copy()
         # Set by the QueryGenerator that shares these types.
         self.query_settings = None
         self.query_optimizer = get_query_optimizer(schema_name)
         self.custom_scalars = get_enabled_scalars(schema_name)
         self._update_field_type_map()
+
+        self._model_name_claims: dict[str, str] = {}
 
         self._type_registry: dict[type[models.Model], type[DjangoObjectType]] = {}
         self._input_type_registry: dict[

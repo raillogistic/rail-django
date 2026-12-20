@@ -33,6 +33,7 @@ LIBRARY_DEFAULTS: dict[str, Any] = {
         "enable_pagination": True,
         "auto_camelcase": True,
         "disable_security_mutations": False,
+        "enable_registration": False,
         "enable_extension_mutations": True,
         "show_form": True,
         "query_extensions": [],
@@ -96,7 +97,7 @@ LIBRARY_DEFAULTS: dict[str, Any] = {
         "backend": "thread",
         "default_queue": "default",
         "result_ttl_seconds": 86400,
-        "max_retries": 3,
+        "max_retries": 0,
         "retry_backoff": True,
         "track_in_database": True,
         "emit_subscriptions": True,
@@ -159,7 +160,12 @@ LIBRARY_DEFAULTS: dict[str, Any] = {
         "rate_limit_requests_per_hour": 1000,
         "enable_query_depth_limiting": True,
         "audited_query_fields": [],
+        # Empty: the limits apply to every operation.
         "limited_query_fields": [],
+        "max_field_count": 1000,
+        "max_aliases": 200,
+        "max_operation_count": 10,
+        "max_batch_size": 10,
         "introspection_roles": ["admin", "developer"],
         # "max_query_depth": 10,  # Unused: This is controlled by performance_settings.max_query_depth
         # "enable_introspection": True,  # Unused: Controlled by schema_settings.enable_introspection

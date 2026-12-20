@@ -8,6 +8,8 @@ cache system status, and performance metrics.
 
 import copy
 import logging
+import os
+from pathlib import Path
 import threading
 import time
 from dataclasses import asdict
@@ -16,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 import psutil
 from django.conf import settings
+from django.core.cache import cache
 from django.db import connections
 
 from .types import HealthStatus, SystemMetrics
@@ -268,22 +271,103 @@ class HealthChecker:
                     )
 
             except Exception as e:
+                error_msg = (
+                    str(e)
+                    if getattr(settings, "DEBUG", False)
+                    else "Connection failed"
+                )
                 health_statuses.append(
                     HealthStatus(
                         component=f"database_{db_alias}",
                         status="unhealthy",
-                        message=f"Database {db_alias} connection failed: {str(e)}",
+                        message=f"Database {db_alias} connection failed: {error_msg}",
                         response_time_ms=(time.time() - start_time) * 1000,
                         timestamp=datetime.now(timezone.utc),
-                        details={"error": str(e)},
+                        details={"error": error_msg},
                     )
                 )
 
         return health_statuses
 
+    def check_readiness(self) -> HealthStatus:
+        """Lightweight DB connectivity probe (`SELECT 1`) for unauthenticated readiness checks."""
+        start_time = time.time()
+        try:
+            conn = connections["default"]
+            with conn.cursor() as cursor:
+                cursor.execute("SELECT 1")
+                row = cursor.fetchone()
+            if row and row[0] == 1:
+                return HealthStatus(
+                    component="database_default",
+                    status="healthy",
+                    message="Database readiness check succeeded",
+                    response_time_ms=(time.time() - start_time) * 1000,
+                    timestamp=datetime.now(timezone.utc),
+                )
+            return HealthStatus(
+                component="database_default",
+                status="unhealthy",
+                message="Database readiness probe returned unexpected result",
+                response_time_ms=(time.time() - start_time) * 1000,
+                timestamp=datetime.now(timezone.utc),
+            )
+        except Exception as e:
+            error_msg = (
+                str(e) if getattr(settings, "DEBUG", False) else "Database unavailable"
+            )
+            return HealthStatus(
+                component="database_default",
+                status="unhealthy",
+                message=f"Database readiness check failed: {error_msg}",
+                response_time_ms=(time.time() - start_time) * 1000,
+                timestamp=datetime.now(timezone.utc),
+            )
+
     def check_cache_health(self) -> List[HealthStatus]:
-        """Check cache system health. Currently disabled, returns empty list."""
-        return []
+        """Probe configured Django cache backend health with a short-lived roundtrip key."""
+        start_time = time.time()
+        probe_key = f"rail_django:health_probe:{os.getpid()}:{threading.get_ident()}"
+        probe_value = "ok"
+        try:
+            cache.set(probe_key, probe_value, timeout=5)
+            fetched = cache.get(probe_key)
+            cache.delete(probe_key)
+            if fetched == probe_value:
+                return [
+                    HealthStatus(
+                        component="cache_default",
+                        status="healthy",
+                        message="Cache roundtrip probe succeeded",
+                        response_time_ms=(time.time() - start_time) * 1000,
+                        timestamp=datetime.now(timezone.utc),
+                        details={"telemetry_available": False},
+                    )
+                ]
+            return [
+                HealthStatus(
+                    component="cache_default",
+                    status="degraded",
+                    message="Cache roundtrip probe mismatch",
+                    response_time_ms=(time.time() - start_time) * 1000,
+                    timestamp=datetime.now(timezone.utc),
+                    details={"telemetry_available": False},
+                )
+            ]
+        except Exception as e:
+            error_msg = (
+                str(e) if getattr(settings, "DEBUG", False) else "Cache backend error"
+            )
+            return [
+                HealthStatus(
+                    component="cache_default",
+                    status="unhealthy",
+                    message=f"Cache probe failed: {error_msg}",
+                    response_time_ms=(time.time() - start_time) * 1000,
+                    timestamp=datetime.now(timezone.utc),
+                    details={"error": error_msg, "telemetry_available": False},
+                )
+            ]
 
     def get_system_metrics(
         self, *, use_cache: bool = True, ttl_seconds: Optional[float] = None
@@ -301,14 +385,15 @@ class HealthChecker:
         try:
             cpu_percent = psutil.cpu_percent(interval=0.0)
             memory = psutil.virtual_memory()
-            disk = psutil.disk_usage("/")
+            disk_root = Path.cwd().anchor or "/"
+            disk = psutil.disk_usage(disk_root)
 
             metrics = SystemMetrics(
                 cpu_usage_percent=cpu_percent,
                 memory_usage_percent=memory.percent,
                 memory_used_mb=memory.used / (1024 * 1024),
                 memory_available_mb=memory.available / (1024 * 1024),
-                disk_usage_percent=(disk.used / disk.total) * 100,
+                disk_usage_percent=(disk.used / disk.total) * 100 if disk.total else 0.0,
                 active_connections=count_active_connections(),
                 cache_hit_rate=0.0,
                 uptime_seconds=time.time() - self.start_time,
@@ -338,7 +423,7 @@ class HealthChecker:
     def get_comprehensive_health_report(
         self, *, use_cache: bool = True, ttl_seconds: Optional[float] = None
     ) -> Dict[str, Any]:
-        """Generate a comprehensive health report for all system components."""
+        """Generate a comprehensive health report without holding `_cache_lock` during I/O."""
         ttl_value = self._resolve_cache_ttl(
             ttl_seconds, "HEALTH_REPORT_CACHE_TTL_SECONDS", 5.0
         )
@@ -347,18 +432,10 @@ class HealthChecker:
             if cached_report:
                 return copy.deepcopy(cached_report)
 
-            cache_owner = type(self)
-            with cache_owner._cache_lock:
-                # Check cache again after acquiring lock without calling _get_cached_health_report
-                # to avoid deadlocking on the non-reentrant threading.Lock
-                now = time.monotonic()
-                cached = cache_owner._health_report_cache
-                if cached and (now - cache_owner._health_report_cache_ts) <= ttl_value:
-                    return copy.deepcopy(cached)
-                
-                return self._generate_and_cache_report(ttl_value, use_cache)
-        else:
-            return self._generate_and_cache_report(ttl_value, use_cache)
+        report = self._generate_and_cache_report(ttl_value, use_cache=False)
+        if use_cache and ttl_value > 0:
+            self._set_cached_health_report(report)
+        return report
 
     def _generate_and_cache_report(self, ttl_value: float, use_cache: bool) -> Dict[str, Any]:
         report_start_time = time.perf_counter()

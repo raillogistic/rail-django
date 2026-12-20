@@ -135,7 +135,7 @@ class Command(BaseCommand):
         # Vérifier les dépendances
         required_packages = [
             ("graphene_django", "Graphene Django"),
-            ("PyJWT", "PyJWT"),
+            ("jwt", "PyJWT"),
             ("qrcode", "QRCode (pour MFA)") if self.enable_mfa else None,
         ]
 

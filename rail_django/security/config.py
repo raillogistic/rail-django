@@ -34,7 +34,6 @@ class SecurityConfig:
             "jwt_header_name": getattr(
                 settings, "JWT_AUTH_HEADER_NAME", "HTTP_AUTHORIZATION"
             ),
-            "jwt_user_cache_timeout": getattr(settings, "JWT_USER_CACHE_TIMEOUT", 300),
             # Configuration d'audit
             "enable_audit_logging": getattr(
                 settings, "GRAPHQL_ENABLE_AUDIT_LOGGING", True

@@ -24,11 +24,24 @@ from ..types import (
     DEFAULT_MAX_LIMIT,
 )
 from ..utils import _coerce_int, _safe_identifier
+from ....security.field_permissions import is_path_readable
 
 if TYPE_CHECKING:
     from ..models.dataset import ReportingDataset
 
 logger = logging.getLogger(__name__)
+
+
+class DatasetFilters:
+    """
+    Filters written in the dataset definition.
+
+    They may use any field, while filters sent by a user are limited to the allowed
+    ones. A dedicated type cannot be forged in a JSON query.
+    """
+
+    def __init__(self, raw: Any):
+        self.raw = raw
 
 
 class DatasetExecutionEngineBase:
@@ -101,6 +114,8 @@ class DatasetExecutionEngineBase:
             model_class = self._source_adapter.get_model_class()
             if model_class is not None:
                 return model_class
+            if not self._source_adapter.supports_orm_operations():
+                return None
         # Fallback for legacy behavior
         try:
             return apps.get_model(
@@ -206,7 +221,11 @@ class DatasetExecutionEngineBase:
             ):
                 warnings.append(f"{label} invalide: {field_name}")
                 continue
-            if allowlist is not None and field_name not in allowlist:
+            if (
+                not self._is_readable(field_name)
+                if allowlist is None
+                else field_name not in allowlist
+            ):
                 warnings.append(f"{label} non autorise: {field_name}")
                 continue
             normalized.append(field_name)
@@ -241,21 +260,40 @@ class DatasetExecutionEngineBase:
                 current_model = field.related_model
         return True
 
+    def _is_readable(self, field_path: str) -> bool:
+        """Check a field chosen by the user, not by the dataset definition."""
+        if self.model is None or self.context is None:
+            return True
+        return is_path_readable(
+            getattr(self.context, "user", None), self.model, field_path
+        )
+
+    def _is_allowed_choice(self, field_path: str, configured: Iterable[Any]) -> bool:
+        """Check the field of a dimension or metric described in a query spec."""
+        if any(field_path == spec.field for spec in configured):
+            return True
+        return (
+            self._allow_ad_hoc()
+            and self._is_allowed_where_field(field_path)
+            and self._is_readable(field_path)
+        )
+
     def _is_allowed_where_field(self, field_path: str) -> bool:
         if self._allow_ad_hoc():
-            return self._validate_field_path(field_path) and (
-                not self._allowed_ad_hoc_fields()
-                or field_path in self._allowed_where_fields()
+            if self._allowed_ad_hoc_fields():
+                return field_path in self._allowed_where_fields()
+            return self._validate_field_path(field_path) and self._is_readable(
+                field_path
             )
         return field_path in self._allowed_where_fields()
 
     def _merge_default_filters(self, where: Any) -> Any:
-        default_filters_raw: Any = self.dataset.default_filters or []
-        if not default_filters_raw:
+        if not self.dataset.default_filters:
             return where
+        default_filters = DatasetFilters(self.dataset.default_filters)
         if where:
-            return {"op": "and", "items": [default_filters_raw, where]}
-        return default_filters_raw
+            return {"op": "and", "items": [default_filters, where]}
+        return default_filters
 
     def _load_dimensions(self) -> list[DimensionSpec]:
         entries = self.dataset.dimensions or []

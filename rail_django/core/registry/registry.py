@@ -256,24 +256,36 @@ class SchemaRegistry:
                 logger.warning(f"App '{app_name}' not found for schema '{name}'")
 
         if schema_info.models:
-            model_names = set()
+            qualified_models = set()
+            unqualified_models = set()
             for model_spec in schema_info.models:
-                if "." in model_spec:
-                    app_label, model_name = model_spec.split(".", 1)
-                    model_names.add(model_name.lower())
-                else:
-                    model_names.add(model_spec.lower())
-            models_list = [m for m in models_list if m._meta.model_name.lower() in model_names]
+                spec = str(model_spec).strip().lower()
+                if "." in spec:
+                    qualified_models.add(spec)
+                elif spec:
+                    unqualified_models.add(spec)
+            models_list = [
+                m
+                for m in models_list
+                if m._meta.label_lower in qualified_models
+                or m._meta.model_name.lower() in unqualified_models
+            ]
 
         if schema_info.exclude_models:
-            exclude_names = set()
+            qualified_excludes = set()
+            unqualified_excludes = set()
             for model_spec in schema_info.exclude_models:
-                if "." in model_spec:
-                    app_label, model_name = model_spec.split(".", 1)
-                    exclude_names.add(model_name.lower())
-                else:
-                    exclude_names.add(model_spec.lower())
-            models_list = [m for m in models_list if m._meta.model_name.lower() not in exclude_names]
+                spec = str(model_spec).strip().lower()
+                if "." in spec:
+                    qualified_excludes.add(spec)
+                elif spec:
+                    unqualified_excludes.add(spec)
+            models_list = [
+                m
+                for m in models_list
+                if m._meta.label_lower not in qualified_excludes
+                and m._meta.model_name.lower() not in unqualified_excludes
+            ]
 
         self._schema_model_cache[name] = list(models_list)
         return list(models_list)

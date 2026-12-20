@@ -3,6 +3,7 @@ GraphQL security validation rules.
 """
 
 import logging
+from typing import Optional
 from graphql import DocumentNode, GraphQLError, ValidationRule
 from graphql.validation import ValidationContext
 
@@ -16,24 +17,28 @@ class QueryComplexityValidationRule(ValidationRule):
     Règle de validation pour la complexité des requêtes.
     """
 
-    def __init__(self, analyzer: GraphQLSecurityAnalyzer):
-        """
-        Initialise la règle de validation.
+    analyzer: Optional[GraphQLSecurityAnalyzer] = None
 
-        Args:
-            analyzer: Analyseur de sécurité
+    def __init__(
+        self,
+        context: ValidationContext,
+        analyzer: Optional[GraphQLSecurityAnalyzer] = None,
+    ):
         """
-        super().__init__()
-        self.analyzer = analyzer
+        Initialise la règle de validation (compatible graphql-core v3).
+        """
+        super().__init__(context)
+        self.analyzer = (
+            analyzer
+            or getattr(type(self), "analyzer", None)
+            or GraphQLSecurityAnalyzer()
+        )
 
     def enter_document(self, node: DocumentNode, *args):
         """
         Valide le document lors de l'entrée.
-
-        Args:
-            node: Nœud du document
         """
-        context = args[0] if args else None
+        context = self.context or (args[0] if args else None)
         if not isinstance(context, ValidationContext):
             return
 

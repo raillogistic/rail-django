@@ -43,13 +43,13 @@ except Exception:
 # and in reverse order for responses
 DEFAULT_MIDDLEWARE: List[type] = [
     AuthenticationMiddleware,
+    RateLimitingMiddleware,
+    QueryComplexityMiddleware,
+    AccessGuardMiddleware,
     TenantContextMiddleware,
     GraphQLAuditMiddleware,
-    RateLimitingMiddleware,
-    AccessGuardMiddleware,
     ValidationMiddleware,
     FieldPermissionMiddleware,
-    QueryComplexityMiddleware,
     PluginMiddleware,
     PerformanceMiddleware,
     LoggingMiddleware,

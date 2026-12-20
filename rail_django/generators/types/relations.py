@@ -51,7 +51,7 @@ class RelationInputTypeGenerator:
         config_signature = self._config_signature(config)
         cache_key = f"{related_model._meta.label_lower}_{relation_type}_Input"
         if parent_model:
-            cache_key += f"_from_{parent_model._meta.model_name}"
+            cache_key += f"_from_{parent_model._meta.label_lower}"
         if remote_field_name:
             cache_key += f"_exclude_{remote_field_name}"
         
@@ -149,10 +149,22 @@ class RelationInputTypeGenerator:
                 else:
                     fields["update"] = graphene.InputField(nested_update_input)
 
-        # Create the InputObjectType dynamically
-        type_name = f"{related_model.__name__}RelationInput"
+        # Create the InputObjectType dynamically (include relation_type to avoid FK/M2M collisions)
+        kind_labels = {
+            "fk": "Fk",
+            "o2o": "O2O",
+            "m2m": "M2M",
+            "reverse": "Reverse",
+        }
+        kind_label = kind_labels.get(
+            str(relation_type).lower(),
+            str(relation_type).title(),
+        )
+        type_name = f"{related_model.__name__}{kind_label}RelationInput"
         if parent_model:
-            type_name = f"{parent_model.__name__}{related_model.__name__}RelationInput"
+            type_name = (
+                f"{parent_model.__name__}{related_model.__name__}{kind_label}RelationInput"
+            )
         if remote_field_name:
             type_name += f"Exclude{remote_field_name.title()}"
         if config_signature != "unified:1:1:1:1:1":

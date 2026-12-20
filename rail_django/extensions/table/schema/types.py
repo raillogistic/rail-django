@@ -96,21 +96,6 @@ class TableActionResultType(graphene.ObjectType):
     errors = graphene.List(TableActionErrorType)
 
 
-class TableViewType(graphene.ObjectType):
-    id = graphene.ID(required=True)
-    name = graphene.String(required=True)
-    isDefault = graphene.Boolean()
-    isPublic = graphene.Boolean()
-    config = graphene.JSONString()
-    createdAt = graphene.String()
-    updatedAt = graphene.String()
-
-
-class SaveTableViewResultType(graphene.ObjectType):
-    ok = graphene.Boolean(required=True)
-    view = graphene.Field(TableViewType)
-
-
 class BulkEditPreviewType(graphene.ObjectType):
     rowId = graphene.ID(required=True)
     field = graphene.String(required=True)
@@ -124,11 +109,3 @@ class BulkEditResultType(graphene.ObjectType):
     affectedCount = graphene.Int(required=True)
     previewChanges = graphene.List(BulkEditPreviewType)
     errors = graphene.List(TableActionErrorType)
-
-
-class ScheduleExportResultType(graphene.ObjectType):
-    ok = graphene.Boolean(required=True)
-    exportId = graphene.String()
-    estimatedCompletionTime = graphene.String()
-    notifyOnComplete = graphene.Boolean()
-    downloadUrl = graphene.String()

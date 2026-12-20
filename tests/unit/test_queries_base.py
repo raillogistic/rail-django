@@ -18,6 +18,7 @@ from django.db import models
 from django.db.models import Q
 from django.test import TestCase
 
+from test_app.models import Category
 from rail_django.generators.queries.base import (
     RESERVED_QUERY_ARGS,
     QueryContext,
@@ -648,7 +649,7 @@ class TestFilterPipelineIntegration:
         mock_applicator._deep_merge = Mock(side_effect=lambda a, b: {**a, **b})
 
         context = QueryContext(
-            model=Mock(__name__="TestModel"),
+            model=Category,
             queryset=mock_queryset,
             info=Mock(context=Mock(user=None)),
             kwargs={

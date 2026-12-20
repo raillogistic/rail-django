@@ -33,6 +33,7 @@ from ..async_jobs import (
     hash_payload,
     job_access_allowed,
     parse_iso_datetime,
+    remove_expired_job_files,
     resolve_managed_job_file,
 )
 from ...utils.sanitization import sanitize_filename_basic
@@ -79,18 +80,11 @@ def _build_excel_cache_key(
     pk: Optional[str],
     user: Optional[Any],
     cache_settings: Dict[str, Any],
+    client_data: Optional[Dict[str, Any]] = None,
+    tenant_id: Optional[str] = None,
 ) -> Optional[str]:
     """
     Build a cache key for an Excel export.
-
-    Args:
-        template_def: The template definition.
-        pk: The primary key.
-        user: The user.
-        cache_settings: Cache settings.
-
-    Returns:
-        The cache key or None if caching is disabled.
     """
     if not cache_settings.get("enable", False):
         return None
@@ -98,6 +92,10 @@ def _build_excel_cache_key(
     payload: Dict[str, Any] = {"template": template_def.url_path, "pk": pk}
     if cache_settings.get("vary_on_user", True):
         payload["user"] = getattr(user, "id", None) or "anon"
+    if tenant_id is not None:
+        payload["tenant_id"] = str(tenant_id)
+    if client_data is not None and cache_settings.get("vary_on_client_data", True):
+        payload["client_data"] = client_data
 
     key_prefix = cache_settings.get("key_prefix", "rail:excel_cache")
     return f"{key_prefix}:{_hash_payload(payload)}"
@@ -167,18 +165,24 @@ def _notify_excel_job_webhook(
     job: Dict[str, Any], async_settings: Dict[str, Any]
 ) -> None:
     """Send a webhook notification for a completed Excel job."""
+    from django.conf import settings as django_settings
+    from rail_django.utils.network import safe_http_request
+
     webhook_url = async_settings.get("webhook_url")
     if not webhook_url:
-        return
-    try:
-        import requests
-    except Exception:
-        logger.warning("requests is unavailable; cannot post Excel webhook")
         return
     headers = async_settings.get("webhook_headers") or {}
     timeout = int(async_settings.get("webhook_timeout_seconds", 10))
     try:
-        requests.post(webhook_url, json=job, headers=headers, timeout=timeout)
+        safe_http_request(
+            "POST",
+            webhook_url,
+            json=job,
+            headers=headers,
+            allow_http=bool(getattr(django_settings, "DEBUG", False)),
+            max_redirects=0,
+            timeout=timeout,
+        )
     except Exception as exc:  # pragma: no cover - network dependent
         logger.warning("Failed to notify Excel webhook: %s", exc)
 
@@ -203,6 +207,8 @@ def _sanitize_filename(filename: str) -> str:
 
 def _run_excel_job(job_id: str) -> None:
     """Run an async Excel generation job."""
+    from ..templating.access import find_request_instance
+    from .access import evaluate_excel_template_access, _resolve_request_user
     from .exporter import _get_excel_data, excel_template_registry
 
     job = _get_excel_job(job_id)
@@ -232,12 +238,21 @@ def _run_excel_job(job_id: str) -> None:
         )
         return
 
+    request = _build_job_request(job.get("owner_id"))
+    setattr(request, "rail_excel_client_data", payload.get("client_data") or {})
+    if payload.get("tenant_id") is not None:
+        setattr(request, "tenant_id", payload.get("tenant_id"))
+    if payload.get("schema_name"):
+        setattr(request, "schema_name", payload.get("schema_name"))
+
     pk = payload.get("pk")
     instance: Optional[models.Model] = None
     if template_def.model:
         try:
-            instance = template_def.model.objects.get(pk=pk)
-        except (template_def.model.DoesNotExist, ValidationError, ValueError, TypeError):
+            instance = find_request_instance(request, template_def.model, pk)
+        except (ValidationError, ValueError, TypeError):
+            instance = None
+        if instance is None:
             _update_excel_job(
                 job_id,
                 {"status": "failed", "error": "Instance not found"},
@@ -245,7 +260,16 @@ def _run_excel_job(job_id: str) -> None:
             )
             return
 
-    request = _build_job_request(job.get("owner_id"))
+    decision = evaluate_excel_template_access(
+        template_def, _resolve_request_user(request), instance=instance
+    )
+    if not decision.allowed:
+        _update_excel_job(
+            job_id,
+            {"status": "failed", "error": decision.reason or "Forbidden"},
+            timeout=timeout,
+        )
+        return
 
     try:
         data = _get_excel_data(
@@ -266,6 +290,7 @@ def _run_excel_job(job_id: str) -> None:
         return
 
     storage_dir = _get_excel_storage_dir(async_settings)
+    remove_expired_job_files(storage_dir, timeout)
     filename = payload.get("filename") or template_def.url_path.replace("/", "-")
     filename = _sanitize_filename(filename)
     file_path = storage_dir / f"{job_id}.xlsx"
@@ -317,6 +342,8 @@ def generate_excel_async(
     request: HttpRequest,
     template_def: ExcelTemplateDefinition,
     pk: Optional[str],
+    client_data: Optional[Dict[str, Any]] = None,
+    tenant_id: Optional[str] = None,
 ) -> Dict[str, Any]:
     """
     Generate an Excel file asynchronously.
@@ -325,6 +352,8 @@ def generate_excel_async(
         request: The HTTP request.
         template_def: The template definition.
         pk: The primary key.
+        client_data: Optional validated client data payload.
+        tenant_id: Optional active tenant identifier.
 
     Returns:
         Job information including job_id and status URLs.
@@ -338,6 +367,16 @@ def generate_excel_async(
     job_id = str(uuid.uuid4())
     now = timezone.now()
     owner = _resolve_request_user(request)
+    resolved_tenant_id = (
+        tenant_id
+        or getattr(request, "tenant_id", None)
+        or getattr(owner, "tenant_id", None)
+    )
+    resolved_client_data = (
+        client_data
+        if client_data is not None
+        else getattr(request, "rail_excel_client_data", {})
+    )
     job = {
         "id": job_id,
         "status": "pending",
@@ -350,6 +389,9 @@ def generate_excel_async(
         "template_path": template_def.url_path,
         "pk": pk,
         "filename": template_def.title,
+        "client_data": resolved_client_data or {},
+        "tenant_id": str(resolved_tenant_id) if resolved_tenant_id is not None else None,
+        "schema_name": getattr(request, "schema_name", None) or "default",
     }
 
     _set_excel_job(job_id, job, timeout=expires_seconds)

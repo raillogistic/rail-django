@@ -358,6 +358,8 @@ RAIL_DJANGO_GRAPHQL = {
         "auto_camelcase": True,
         # Disable generation of security-related mutations (login, etc.)
         "disable_security_mutations": False,
+        # Let anyone create an account with the "register" mutation
+        "enable_registration": False,
         # Show metadata fields in schema
         "show_metadata": True,
         # List of custom query extension classes to add
@@ -490,8 +492,8 @@ RAIL_DJANGO_GRAPHQL = {
         "default_queue": "default",
         # How long to keep task results (seconds)
         "result_ttl_seconds": 86400,
-        # Max retry attempts for failed tasks
-        "max_retries": 3,
+        # Max retry attempts for failed tasks (a retry runs the whole function again)
+        "max_retries": 0,
         # Use exponential backoff between retries
         "retry_backoff": True,
         # Persist task progress/results in the database
@@ -575,8 +577,8 @@ RAIL_DJANGO_GRAPHQL = {
         # "max_query_depth": 10,  # Unused: This is controlled by performance_settings.max_query_depth
         # "enable_introspection": True,  # Unused: Controlled by schema_settings.enable_introspection
         # "enable_graphiql": True,  # Unused: Controlled by schema_settings.enable_graphiql
-        # Allowed CORS origins
-        "allowed_origins": ["*"],
+        # Allowed CORS origins (configure explicitly per deployment environment)
+        "allowed_origins": list(CORS_ALLOWED_ORIGINS),
         # Enable CSRF protection
         "enable_csrf_protection": True,
         # Enable CORS headers

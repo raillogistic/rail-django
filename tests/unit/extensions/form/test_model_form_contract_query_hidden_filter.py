@@ -17,6 +17,11 @@ def _info_stub():
 
 
 def test_model_form_contract_hides_hidden_fields_by_default(monkeypatch):
+    # Access rules are tested elsewhere; anonymous users are refused.
+    monkeypatch.setattr(
+        "rail_django.extensions.form.schema.queries.user_can_discover_model",
+        lambda *_args: True,
+    )
     payload = {
         "id": "test_app.Product.CREATE",
         "app_label": "test_app",
@@ -46,6 +51,11 @@ def test_model_form_contract_hides_hidden_fields_by_default(monkeypatch):
 
 
 def test_model_form_contract_shows_hidden_fields_when_read_only_true(monkeypatch):
+    # Access rules are tested elsewhere; anonymous users are refused.
+    monkeypatch.setattr(
+        "rail_django.extensions.form.schema.queries.user_can_discover_model",
+        lambda *_args: True,
+    )
     payload = {
         "id": "test_app.Product.CREATE",
         "app_label": "test_app",

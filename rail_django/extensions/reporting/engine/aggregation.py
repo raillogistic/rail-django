@@ -49,21 +49,17 @@ class AggregationMixin:
         queryset = self._source_adapter.get_base_queryset(
             context=getattr(self, "context", None)
         )
-        default_filters_raw: Any = self.dataset.default_filters or []
         runtime_filters_raw: Any = runtime_filters or []
         if isinstance(runtime_filters_raw, list) and all(
             isinstance(item, FilterSpec) for item in runtime_filters_raw
         ):
             runtime_filters_raw = [item.__dict__ for item in runtime_filters_raw]
-        where = (
-            default_filters_raw
-            if not runtime_filters_raw
-            else {"op": "and", "items": [default_filters_raw, runtime_filters_raw]}
-        )
-        queryset, applied_filters, warnings = self._apply_where(
+        queryset, annotations, applied_filters, warnings = self._prepare_aggregation(
             queryset,
-            where=where,
+            where=self._merge_default_filters(runtime_filters_raw),
             quick_search=quick_search,
+            dimensions=self.dimensions,
+            metrics=self.metrics,
         )
 
         simple_dimension_fields = [
@@ -80,12 +76,6 @@ class AggregationMixin:
             dim.name: self._dimension_expression(dim) for dim in alias_dimensions
         }
         alias_map = {dim.field: dim.name for dim in alias_dimensions}
-
-        annotations = self._build_annotations(
-            self.metrics,
-            allowed_where_fields={dim.field for dim in self.dimensions if dim.field}
-            | {metric.field for metric in self.metrics if metric.field},
-        )
 
         if simple_dimension_fields or alias_exprs:
             queryset = queryset.values(*simple_dimension_fields, **alias_exprs)
@@ -186,7 +176,7 @@ class AggregationMixin:
                 if not field_path:
                     warnings.append("Dimension incomplete: champ manquant.")
                     continue
-                if not self._allow_ad_hoc() and raw_name not in by_name:
+                if not self._is_allowed_choice(field_path, self.dimensions):
                     warnings.append(f"Dimension ad-hoc refusee: {raw_name}")
                     continue
                 name = (
@@ -242,7 +232,19 @@ class AggregationMixin:
                 }:
                     warnings.append(f"Mesure incomplete ({raw_name}): champ manquant.")
                     continue
-                if not self._allow_ad_hoc() and raw_name not in by_name:
+                configured = by_name.get(raw_name)
+                if (
+                    configured
+                    and configured.field == field_path
+                    and configured.aggregation
+                    == (entry.get("aggregation") or configured.aggregation)
+                    and not entry.get("filter")
+                ):
+                    resolved.append(configured)  # Keeps the configured filter.
+                    continue
+                if field_path and not self._is_allowed_choice(
+                    field_path, [*self.metrics, *self.dimensions]
+                ):
                     warnings.append(f"Mesure ad-hoc refusee: {raw_name}")
                     continue
                 resolved.append(

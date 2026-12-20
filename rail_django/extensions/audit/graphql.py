@@ -3,11 +3,17 @@ GraphQL mutations and inputs for Audit.
 """
 
 from datetime import datetime, timezone
+import json
 import graphene
+from django.conf import settings
+from django.core.cache import cache
 from graphql import GraphQLError
 
 from ...security import security, EventType, Severity, Outcome
 from ...security.context import get_client_ip
+
+_MAX_FRONTEND_METADATA_BYTES = 8192
+_MAX_FRONTEND_TEXT_LEN = 512
 
 
 class FrontendAuditEventInput(graphene.InputObjectType):
@@ -60,28 +66,66 @@ class LogFrontendAuditMutation(graphene.Mutation):
                 "Authentification requise pour journaliser cette action."
             )
 
+        rate_limit = int(getattr(settings, "AUDIT_FRONTEND_RATE_LIMIT_PER_MINUTE", 60) or 60)
+        if rate_limit > 0:
+            rate_key = f"rail:frontend_audit:rate:{getattr(user, 'id', 'anon')}"
+            try:
+                if cache.add(rate_key, 1, timeout=60):
+                    current = 1
+                else:
+                    current = cache.incr(rate_key)
+                if current > rate_limit:
+                    raise GraphQLError("Limite de journalisation frontend atteinte.")
+            except GraphQLError:
+                raise
+            except Exception:
+                pass
+
+        metadata = input.get("metadata") or {}
+        try:
+            serialized_metadata = json.dumps(metadata, default=str)
+        except (TypeError, ValueError):
+            raise GraphQLError("Métadonnées d'audit invalides.")
+        if len(serialized_metadata.encode("utf-8")) > _MAX_FRONTEND_METADATA_BYTES:
+            raise GraphQLError("Métadonnées d'audit trop volumineuses.")
+
         severity_raw = str(input.get("severity") or "info").lower()
         severity_map = {
             "low": Severity.INFO,
-            "medium": Severity.WARNING,
-            "high": Severity.ERROR,
-            "critical": Severity.CRITICAL,
             "info": Severity.INFO,
+            "debug": Severity.INFO,
+            "medium": Severity.WARNING,
             "warning": Severity.WARNING,
-            "error": Severity.ERROR,
-            "debug": Severity.DEBUG,
+            "high": Severity.WARNING,
+            "error": Severity.WARNING,
+            "critical": Severity.WARNING,
         }
         severity = severity_map.get(severity_raw, Severity.INFO)
 
+        derived_roles: list[str] = []
+        try:
+            from ...security.rbac.manager import role_manager
+
+            derived_roles = list(role_manager.get_user_roles(user) or [])
+        except Exception:
+            derived_roles = []
+
+        description = input.get("description")
+        if isinstance(description, str) and len(description) > _MAX_FRONTEND_TEXT_LEN:
+            description = description[:_MAX_FRONTEND_TEXT_LEN]
+        source_route = input.get("source_route")
+        if isinstance(source_route, str) and len(source_route) > _MAX_FRONTEND_TEXT_LEN:
+            source_route = source_route[:_MAX_FRONTEND_TEXT_LEN]
+
         additional_data = {
-            "app_name": input.get("app_name"),
-            "model_name": input.get("model_name"),
-            "operation": input.get("operation"),
-            "component": input.get("component"),
-            "roles": input.get("roles") or [],
-            "metadata": input.get("metadata") or {},
-            "description": input.get("description"),
-            "source_route": input.get("source_route"),
+            "app_name": str(input.get("app_name") or "")[:128],
+            "model_name": str(input.get("model_name") or "")[:128],
+            "operation": str(input.get("operation") or "")[:128],
+            "component": str(input.get("component") or "")[:128],
+            "roles": derived_roles,
+            "metadata": metadata,
+            "description": description,
+            "source_route": source_route,
         }
 
         try:

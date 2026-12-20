@@ -10,6 +10,7 @@ can describe their API surface declaratively from a single place.
 from __future__ import annotations
 
 import logging
+import threading
 from typing import Any, Optional
 
 from django.core.exceptions import FieldDoesNotExist
@@ -379,6 +380,9 @@ class GraphQLMeta(GraphQLMetaAPIMixin):
             )
 
 
+_GRAPHQL_META_LOCK = threading.RLock()
+
+
 def get_model_graphql_meta(model_class: type[models.Model]) -> GraphQLMeta:
     """
     Get or create GraphQLMeta configuration for a model.
@@ -389,7 +393,9 @@ def get_model_graphql_meta(model_class: type[models.Model]) -> GraphQLMeta:
     Returns:
         GraphQLMeta instance for the model
     """
-    if not hasattr(model_class, "_graphql_meta_instance"):
-        model_class._graphql_meta_instance = GraphQLMeta(model_class)
+    if "_graphql_meta_instance" not in model_class.__dict__:
+        with _GRAPHQL_META_LOCK:
+            if "_graphql_meta_instance" not in model_class.__dict__:
+                model_class._graphql_meta_instance = GraphQLMeta(model_class)
 
-    return model_class._graphql_meta_instance
+    return model_class.__dict__["_graphql_meta_instance"]

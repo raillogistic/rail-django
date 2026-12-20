@@ -7,12 +7,20 @@ configuration validation, schema structure validation, and conflict detection.
 
 import logging
 import re
+import threading
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Set
 
 from django.apps import apps
 from django.core.exceptions import ImproperlyConfigured
-from graphql import GraphQLSchema, validate_schema
+from graphql import (
+    GraphQLSchema,
+    get_named_type,
+    is_interface_type,
+    is_object_type,
+    is_union_type,
+    validate_schema,
+)
 from graphql.error import GraphQLError
 from packaging.version import InvalidVersion, Version
 
@@ -91,7 +99,15 @@ class SchemaValidator:
     MAX_SCHEMA_NAME_LENGTH = 50
 
     def __init__(self):
-        self.error_handler = ValidationErrorHandler()
+        self._thread_local = threading.local()
+
+    @property
+    def error_handler(self) -> ValidationErrorHandler:
+        handler = getattr(self._thread_local, "error_handler", None)
+        if handler is None:
+            handler = ValidationErrorHandler()
+            self._thread_local.error_handler = handler
+        return handler
 
     @handle_validation_exception
     def validate_schema(self, schema_info: Optional[SchemaInfo] = None, **kwargs) -> ValidationResult:
@@ -291,24 +307,63 @@ class SchemaValidator:
             logger.warning(f"Could not validate schema complexity for '{schema_name}': {e}")
 
     def _check_circular_references(self, graphql_schema: GraphQLSchema):
-        """Check for potential circular references in schema."""
-        # This is a simplified check - a full implementation would be more complex
-        visited = set()
+        """Detect cycles across GraphQL object, interface, and union types using DFS."""
+        visited: set[str] = set()
+        reported_cycles: set[tuple[str, ...]] = set()
 
-        def check_type(type_obj, path: set[str]):
-            if hasattr(type_obj, 'name') and type_obj.name in path:
-                self.error_handler.add_warning(
-                    'schema',
-                    f"Potential circular reference detected involving type '{type_obj.name}'",
-                    'CIRCULAR_REFERENCE'
-                )
+        def iter_child_types(type_obj):
+            if is_object_type(type_obj) or is_interface_type(type_obj):
+                fields = getattr(type_obj, "fields", None) or {}
+                for field in fields.values():
+                    named = get_named_type(getattr(field, "type", None))
+                    if named is not None and not str(getattr(named, "name", "")).startswith("__"):
+                        if is_object_type(named) or is_interface_type(named) or is_union_type(named):
+                            yield named
+            if is_union_type(type_obj):
+                for member in getattr(type_obj, "types", None) or ():
+                    yield member
+            if is_interface_type(type_obj):
+                try:
+                    for possible in graphql_schema.get_possible_types(type_obj):
+                        yield possible
+                except Exception:
+                    pass
+
+        def dfs(type_obj, path: list[str], path_set: set[str]) -> None:
+            type_name = getattr(type_obj, "name", None)
+            if not type_name or str(type_name).startswith("__"):
+                return
+            if type_name in path_set:
+                idx = path.index(type_name)
+                cycle = tuple(path[idx:])
+                if cycle not in reported_cycles:
+                    reported_cycles.add(cycle)
+                    cycle_str = " -> ".join([*cycle, type_name])
+                    self.error_handler.add_warning(
+                        "schema",
+                        f"Circular reference detected in GraphQL schema: {cycle_str}",
+                        "CIRCULAR_REFERENCE",
+                    )
+                return
+            if type_name in visited:
                 return
 
-            # Add more sophisticated circular reference detection here
+            path.append(type_name)
+            path_set.add(type_name)
+            try:
+                for child in iter_child_types(type_obj):
+                    dfs(child, path, path_set)
+            finally:
+                path_set.remove(type_name)
+                path.pop()
+                visited.add(type_name)
 
-        # Start checking from Query type
         if graphql_schema.query_type:
-            check_type(graphql_schema.query_type, set())
+            dfs(graphql_schema.query_type, [], set())
+        for tname, tobj in (getattr(graphql_schema, "type_map", None) or {}).items():
+            if not str(tname).startswith("__") and tname not in visited:
+                if is_object_type(tobj) or is_interface_type(tobj) or is_union_type(tobj):
+                    dfs(tobj, [], set())
 
     def _check_deprecated_fields(self, graphql_schema: GraphQLSchema, schema_name: str):
         """Check for deprecated fields in schema."""

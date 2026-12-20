@@ -4,6 +4,8 @@ Permission pipeline steps.
 Checks Django model permissions and GraphQLMeta operation guards.
 """
 
+from typing import Any, Optional
+
 from ..base import MutationStep
 from ..context import MutationContext
 
@@ -53,6 +55,12 @@ class ModelPermissionStep(MutationStep):
         """
         if not self.require_model_permissions:
             return ctx
+
+        graphql_meta = ctx.graphql_meta
+        if graphql_meta is not None:
+            guards = getattr(graphql_meta, "_operation_guards", None) or {}
+            if ctx.operation in guards or "*" in guards:
+                return ctx
 
         user = ctx.user
         if user is None:
@@ -111,6 +119,59 @@ class OperationGuardStep(MutationStep):
         return ctx
 
 
+def check_abac_permission(
+    user: Any,
+    model: type,
+    permission: str,
+    operation: str,
+    *,
+    instance: Any = None,
+    request: Any = None,
+    info: Any = None,
+    schema_name: str | None = None,
+) -> Optional[str]:
+    """Evaluate hybrid RBAC+ABAC policy when ABAC is enabled.
+
+    Returns an error reason string if denied, or None when allowed/disabled.
+    """
+    from rail_django.config_proxy import get_setting
+
+    schema_name = schema_name or getattr(
+        getattr(info, "context", None), "schema_name", None
+    )
+    if not bool(
+        get_setting("security_settings.enable_abac", False, schema_name=schema_name)
+    ):
+        return None
+    if user is None:
+        return None
+
+    try:
+        from rail_django.security.hybrid import hybrid_engine
+        from rail_django.security.rbac import PermissionContext
+    except Exception:
+        return None
+
+    perm_context = PermissionContext(
+        user=user,
+        object_instance=instance,
+        model_class=model,
+        operation=operation,
+        additional_context={"request": request},
+    )
+    decision = hybrid_engine.has_permission(
+        user,
+        permission,
+        context=perm_context,
+        instance=instance,
+        request=request,
+        info=info,
+    )
+    if not decision.allowed:
+        return f"Access denied by hybrid RBAC+ABAC policy: {decision.reason}"
+    return None
+
+
 class ABACPermissionStep(MutationStep):
     """
     Hybrid RBAC+ABAC permission check in the mutation pipeline.
@@ -122,42 +183,16 @@ class ABACPermissionStep(MutationStep):
     name = "abac_permission"
 
     def execute(self, ctx: MutationContext) -> MutationContext:
-        from rail_django.config_proxy import get_setting
-
-        if not bool(get_setting("security_settings.enable_abac", False)):
-            return ctx
-
-        user = ctx.user
-        if user is None:
-            return ctx
-
-        try:
-            from rail_django.security.hybrid import hybrid_engine
-            from rail_django.security.rbac import PermissionContext
-        except Exception:
-            return ctx
-
-        permission = ctx.get_permission_codename()
-        perm_context = PermissionContext(
-            user=user,
-            object_instance=ctx.instance,
-            model_class=ctx.model,
-            operation=ctx.operation,
-            additional_context={"request": ctx.request},
-        )
-
-        decision = hybrid_engine.has_permission(
-            user,
-            permission,
-            context=perm_context,
+        denial_reason = check_abac_permission(
+            ctx.user,
+            ctx.model,
+            ctx.get_permission_codename(),
+            ctx.operation,
             instance=ctx.instance,
             request=ctx.request,
             info=ctx.info,
+            schema_name=getattr(ctx, "schema_name", None),
         )
-        if not decision.allowed:
-            ctx.add_error(
-                f"Access denied by hybrid RBAC+ABAC policy: {decision.reason}",
-                code="PERMISSION_DENIED",
-            )
-
+        if denial_reason:
+            ctx.add_error(denial_reason, code="PERMISSION_DENIED")
         return ctx

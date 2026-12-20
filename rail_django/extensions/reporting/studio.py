@@ -23,7 +23,11 @@ from .models import (
     ReportingReportBlock,
     ReportingVisualization,
 )
-from .security import reporting_user_roles
+from .security import (
+    dataset_is_visible_to_user,
+    report_is_visible_to_user,
+    reporting_user_roles,
+)
 from .types import SAFE_BUILTINS, SAFE_QUERY_BUILTINS, ReportingError
 from .visualization_registry import get_available_types, get_visualization_type
 
@@ -77,7 +81,29 @@ class ReportingStudioService:
     def __init__(self, context: Any):
         self.context = context
         self.user = getattr(context, "user", None)
+        self._schema_cache: dict[tuple[str, str], dict] = {}
         self._require_author()
+
+    def _admin_roles(self) -> set[str]:
+        config = _reporting_config()
+        return {"reporting_admin", *config.get("admin_roles", [])}
+
+    def _is_admin(self) -> bool:
+        if getattr(self.user, "is_superuser", False):
+            return True
+        return bool(self._admin_roles().intersection(reporting_user_roles(self.user)))
+
+    def _require_asset_mutable(self, asset: Any, origin_cls: Any, label: str) -> None:
+        if getattr(asset, "origin", None) != origin_cls.STUDIO:
+            raise ReportingError(f"Un {label} catalogue ne peut pas etre modifie.")
+        if not self._is_admin() and getattr(asset, "created_by_id", None) != getattr(
+            self.user, "pk", None
+        ):
+            raise ReportingError(f"Permission refusee pour modifier ce {label}.")
+
+    def _require_dataset_visible(self, dataset: ReportingDataset) -> None:
+        if not self._is_admin() and not dataset_is_visible_to_user(dataset, self.user):
+            raise ReportingError("Acces refuse pour ce jeu de donnees.")
 
     def _author_roles(self) -> set[str]:
         config = _reporting_config()
@@ -128,8 +154,13 @@ class ReportingStudioService:
         return code
 
     def _schema(self, app_label: str, model_name: str) -> dict:
+        cache_key = (str(app_label).lower(), str(model_name).lower())
+        if cache_key in self._schema_cache:
+            return self._schema_cache[cache_key]
         try:
-            return get_model_schema_for_user(app_label, model_name, self.user)
+            schema = get_model_schema_for_user(app_label, model_name, self.user)
+            self._schema_cache[cache_key] = schema
+            return schema
         except Exception as exc:
             raise ReportingError(
                 f"Modele non autorise: {app_label}.{model_name}"
@@ -172,7 +203,12 @@ class ReportingStudioService:
         self._path_info(app_label, model_name, field)
         if lookup not in SUPPORTED_LOOKUPS:
             raise ReportingError(f"Operateur non autorise: {lookup}")
-        return {"field": field, "lookup": lookup, "value": item.get("value")}
+        return {
+            "field": field,
+            "lookup": lookup,
+            "value": item.get("value"),
+            **{key: item[key] for key in ("negate", "connector") if item.get(key)},
+        }
 
     @staticmethod
     def _dataset_fields(dataset: ReportingDataset) -> set[str]:
@@ -193,6 +229,8 @@ class ReportingStudioService:
         existing = (
             ReportingDataset.objects.get(pk=data["id"]) if data.get("id") else None
         )
+        if existing is not None:
+            self._require_asset_mutable(existing, ReportingDataset.Origin, "dataset")
         app_label = str(data.get("source_app_label") or "").strip()
         model_name = str(data.get("source_model") or "").strip()
         self._schema(app_label, model_name)
@@ -240,7 +278,20 @@ class ReportingStudioService:
                     "label": str(item.get("label") or name),
                     "aggregation": aggregation,
                     **({"format": str(item["format"])} if item.get("format") else {}),
-                    **({"filter": item["filter"]} if item.get("filter") else {}),
+                    **(
+                        {
+                            "filter": [
+                                self._filter(condition, app_label, model_name)
+                                for condition in (
+                                    item["filter"]
+                                    if isinstance(item["filter"], list)
+                                    else [item["filter"]]
+                                )
+                            ]
+                        }
+                        if item.get("filter")
+                        else {}
+                    ),
                 }
             )
         if len(metrics) > 50:
@@ -350,9 +401,7 @@ class ReportingStudioService:
                     )
         return dataset
 
-    def preview_dataset(self, data: dict) -> dict:
-        """Validate and execute an unsaved dataset definition."""
-        dataset = self.build_dataset(data)
+    def _preview_built_dataset(self, dataset: ReportingDataset) -> dict:
         if dataset.metrics:
             spec = {
                 "dimensions": [item["name"] for item in dataset.dimensions[:2]],
@@ -368,11 +417,16 @@ class ReportingStudioService:
             }
         return dataset.run_query(context=self.context, spec=spec)
 
+    def preview_dataset(self, data: dict) -> dict:
+        """Validate and execute an unsaved dataset definition."""
+        dataset = self.build_dataset(data)
+        return self._preview_built_dataset(dataset)
+
     @transaction.atomic
     def save_dataset(self, data: dict) -> dict:
         """Preview and persist a validated dataset definition."""
         dataset = self.build_dataset(data)
-        self.preview_dataset(data)
+        self._preview_built_dataset(dataset)
         dataset.save()
         return self.dataset_json(dataset)
 
@@ -381,6 +435,7 @@ class ReportingStudioService:
         dataset = ReportingDataset.objects.get(pk=asset_id)
         if dataset.origin != ReportingDataset.Origin.STUDIO:
             raise ReportingError("Un dataset catalogue ne peut pas etre supprime.")
+        self._require_asset_mutable(dataset, ReportingDataset.Origin, "dataset")
         if dataset.visualizations.exists():
             raise ReportingError("Supprimez d'abord les visualisations liees.")
         dataset.delete()
@@ -388,11 +443,16 @@ class ReportingStudioService:
     def build_visualization(self, data: dict) -> ReportingVisualization:
         """Validate input and return an unsaved visualization instance."""
         dataset = ReportingDataset.objects.get(pk=data.get("dataset_id"))
+        self._require_dataset_visible(dataset)
         existing = (
             ReportingVisualization.objects.get(pk=data["id"])
             if data.get("id")
             else None
         )
+        if existing is not None:
+            self._require_asset_mutable(
+                existing, ReportingVisualization.Origin, "visuel"
+            )
         kind = str(data.get("kind") or "").lower()
         kind_config = get_visualization_type(kind)
         if not kind_config:
@@ -507,6 +567,9 @@ class ReportingStudioService:
             raise ReportingError(
                 "Une visualisation catalogue ne peut pas etre supprimee."
             )
+        self._require_asset_mutable(
+            visualization, ReportingVisualization.Origin, "visuel"
+        )
         if visualization.blocks.exists():
             raise ReportingError(
                 "Cette visualisation est encore utilisee par un rapport."
@@ -568,6 +631,8 @@ class ReportingStudioService:
         existing = (
             ReportingReport.objects.get(pk=data["id"]) if data.get("id") else None
         )
+        if existing is not None:
+            self._require_asset_mutable(existing, ReportingReport.Origin, "rapport")
         raw_blocks = data.get("blocks") or []
         if not raw_blocks or len(raw_blocks) > 50:
             raise ReportingError("Un rapport doit contenir entre 1 et 50 blocs.")
@@ -594,6 +659,7 @@ class ReportingStudioService:
             if width not in SUPPORTED_WIDTHS:
                 raise ReportingError(f"Largeur de bloc non supportee: {width}")
             datasets[visualization.dataset.code] = visualization.dataset
+            self._require_dataset_visible(visualization.dataset)
             blocks.append(
                 {
                     "visualization": visualization,
@@ -645,9 +711,9 @@ class ReportingStudioService:
         report.full_clean(exclude=["filters"] if not report.filters else None)
         return report, blocks
 
-    def preview_report(self, data: dict) -> dict:
-        """Render an unsaved report definition."""
-        report, blocks = self.build_report(data)
+    def _preview_built_report(
+        self, report: ReportingReport, blocks: list[dict]
+    ) -> dict:
         rendered = []
         for index, item in enumerate(blocks, start=1):
             payload = item["visualization"].render(context=self.context, limit=20)
@@ -674,11 +740,16 @@ class ReportingStudioService:
             "export_formats": [],
         }
 
+    def preview_report(self, data: dict) -> dict:
+        """Render an unsaved report definition."""
+        report, blocks = self.build_report(data)
+        return self._preview_built_report(report, blocks)
+
     @transaction.atomic
     def save_report(self, data: dict) -> dict:
         """Render and atomically persist a report and its blocks."""
         report, blocks = self.build_report(data)
-        self.preview_report(data)
+        self._preview_built_report(report, blocks)
         report.save()
         report.blocks.all().delete()
         ReportingReportBlock.objects.bulk_create(
@@ -691,6 +762,7 @@ class ReportingStudioService:
         report = ReportingReport.objects.get(pk=asset_id)
         if report.origin != ReportingReport.Origin.STUDIO:
             raise ReportingError("Un rapport catalogue ne peut pas etre supprime.")
+        self._require_asset_mutable(report, ReportingReport.Origin, "rapport")
         report.delete()
 
     def capabilities(self) -> dict:
@@ -723,26 +795,33 @@ class ReportingStudioService:
         }
 
     def list_datasets(self) -> list[dict]:
-        """Serialize all datasets available in the authoring catalog."""
+        """Serialize all datasets visible to the caller in the authoring catalog."""
+        datasets = ReportingDataset.objects.prefetch_related("visualizations")
         return [
             self.dataset_json(item)
-            for item in ReportingDataset.objects.prefetch_related("visualizations")
+            for item in datasets
+            if self._is_admin() or dataset_is_visible_to_user(item, self.user)
         ]
 
     def list_visualizations(self) -> list[dict]:
-        """Serialize all visualizations available in the authoring catalog."""
+        """Serialize all visualizations visible to the caller in the authoring catalog."""
+        visualizations = ReportingVisualization.objects.select_related("dataset")
         return [
             self.visualization_json(item)
-            for item in ReportingVisualization.objects.select_related("dataset")
+            for item in visualizations
+            if self._is_admin()
+            or dataset_is_visible_to_user(item.dataset, self.user)
         ]
 
     def list_reports(self) -> list[dict]:
-        """Serialize all reports available in the authoring catalog."""
+        """Serialize all reports visible to the caller in the authoring catalog."""
+        reports = ReportingReport.objects.prefetch_related(
+            "blocks__visualization__dataset"
+        )
         return [
             self.report_json(item)
-            for item in ReportingReport.objects.prefetch_related(
-                "blocks__visualization__dataset"
-            )
+            for item in reports
+            if self._is_admin() or report_is_visible_to_user(item, self.user)
         ]
 
     def dataset_json(self, dataset: ReportingDataset) -> dict:

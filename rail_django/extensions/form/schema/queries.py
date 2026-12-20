@@ -11,6 +11,8 @@ from django.apps import apps
 from django.utils import timezone
 from graphql import GraphQLError
 
+from ....generators.related_access import get_visible_instance
+from ...metadata.services import user_can_discover_model
 from ..extractors.base import FormConfigExtractor
 from ..extractors.model_form_contract_extractor import ModelFormContractExtractor
 from ..config import DEFAULT_FORM_ERROR_KEY, is_generated_form_enabled
@@ -105,6 +107,16 @@ class FormQuery(graphene.ObjectType):
         description="Get generated model-form initial data payload.",
     )
 
+    @staticmethod
+    def _resolve_model_for_user(app_label: str, model_name: str, user: Any):
+        try:
+            model_cls = apps.get_model(app_label, model_name)
+        except LookupError as exc:
+            raise GraphQLError(f"Model '{app_label}.{model_name}' not found.") from exc
+        if not user_can_discover_model(model_cls, user):
+            raise GraphQLError("Access denied")
+        return model_cls
+
     def resolve_form_config(
         self,
         info,
@@ -114,11 +126,12 @@ class FormQuery(graphene.ObjectType):
         mode: str = "CREATE",
     ) -> dict[str, Any]:
         user = getattr(info.context, "user", None)
+        self._resolve_model_for_user(app, model, user)
         extractor = FormConfigExtractor(
             schema_name=getattr(info.context, "schema_name", "default")
         )
         return extractor.extract(
-            app, model, user=user, object_id=object_id, mode=mode
+            app, model, user=user, object_id=object_id, mode=mode, info=info
         )
 
     def resolve_form_data(
@@ -130,11 +143,15 @@ class FormQuery(graphene.ObjectType):
         mode: str = "UPDATE",
     ) -> dict[str, Any]:
         user = getattr(info.context, "user", None)
+        model_cls = self._resolve_model_for_user(app, model, user)
         extractor = FormConfigExtractor(
             schema_name=getattr(info.context, "schema_name", "default")
         )
-        model_cls = apps.get_model(app, model)
-        instance = extractor._load_instance(model_cls, object_id=object_id)
+        instance = get_visible_instance(
+            info, model_cls, object_id, extractor.schema_name
+        )
+        if not instance:
+            raise GraphQLError(f"Instance '{app}.{model}' with id {object_id} not found.")
         config = extractor.extract(
             app,
             model,
@@ -142,13 +159,23 @@ class FormQuery(graphene.ObjectType):
             object_id=object_id,
             mode=mode,
             instance=instance,
+            info=info,
         )
+        permissions = config.get("permissions") or {}
+        operation_matrix = permissions.get("operations") or {}
+        view_operation = operation_matrix.get("view") or {}
+        can_view = bool(view_operation.get("allowed", permissions.get("can_view", True)))
+        if not can_view:
+            raise GraphQLError(
+                str(view_operation.get("reason") or "Permission denied.")
+            )
         initial_values = extractor.extract_initial_values(
             app,
             model,
             object_id=object_id,
             user=user,
             instance=instance,
+            info=info,
         )
         return {
             "config": config,
@@ -172,7 +199,13 @@ class FormQuery(graphene.ObjectType):
             model = ref.get("model")
             if not app or not model:
                 continue
-            results.append(extractor.extract(app, model, user=user, mode=mode))
+            try:
+                model_cls = apps.get_model(app, model)
+            except LookupError:
+                continue
+            if not user_can_discover_model(model_cls, user):
+                continue
+            results.append(extractor.extract(app, model, user=user, mode=mode, info=info))
         return results
 
     def resolve_form_type_definitions(
@@ -191,7 +224,13 @@ class FormQuery(graphene.ObjectType):
             model = ref.get("model")
             if not app or not model:
                 continue
-            configs.append(extractor.extract(app, model, user=user))
+            try:
+                model_cls = apps.get_model(app, model)
+            except LookupError:
+                continue
+            if not user_can_discover_model(model_cls, user):
+                continue
+            configs.append(extractor.extract(app, model, user=user, info=info))
             model_names.append(model)
 
         return {
@@ -213,6 +252,7 @@ class FormQuery(graphene.ObjectType):
             schema_name=getattr(info.context, "schema_name", "default")
         )
         user = getattr(info.context, "user", None)
+        self._resolve_model_for_user(app_label, model_name, user)
         contract = extractor.extract_contract(
             app_label,
             model_name,
@@ -239,6 +279,7 @@ class FormQuery(graphene.ObjectType):
             schema_name=getattr(info.context, "schema_name", "default")
         )
         user = getattr(info.context, "user", None)
+        self._resolve_model_for_user(app_label, model_name, user)
 
         contract = extractor.extract_contract(
             app_label,
@@ -282,13 +323,29 @@ class FormQuery(graphene.ObjectType):
         if not model_refs:
             model_refs = []
             for model in apps.get_models():
-                if is_generated_form_enabled(model):
+                if is_generated_form_enabled(model) and user_can_discover_model(
+                    model, user
+                ):
                     model_refs.append(
                         {
                             "app_label": model._meta.app_label,
                             "model_name": model.__name__,
                         }
                     )
+        else:
+            filtered_refs = []
+            for ref in model_refs:
+                app_ref = ref.get("app_label") or ref.get("app")
+                model_ref = ref.get("model_name") or ref.get("model")
+                if not app_ref or not model_ref:
+                    continue
+                try:
+                    model_cls = apps.get_model(app_ref, model_ref)
+                except LookupError:
+                    continue
+                if user_can_discover_model(model_cls, user):
+                    filtered_refs.append(ref)
+            model_refs = filtered_refs
 
         return extractor.extract_contract_page(
             model_refs,
@@ -313,17 +370,18 @@ class FormQuery(graphene.ObjectType):
             schema_name=getattr(info.context, "schema_name", "default")
         )
         user = getattr(info.context, "user", None)
-
-        # Keep explicit guard and message to drive frontend fallback decisions.
-        try:
-            model = apps.get_model(app_label, model_name)
-        except LookupError as exc:
-            raise GraphQLError(
-                f"Model '{app_label}.{model_name}' not found."
-            ) from exc
+        model = self._resolve_model_for_user(app_label, model_name, user)
         if not is_generated_form_enabled(model):
             raise GraphQLError(
                 f"Generated form contract is not enabled for '{app_label}.{model_name}'."
+            )
+
+        visible_instance = get_visible_instance(
+            info, model, object_id, extractor.schema_name
+        )
+        if not visible_instance:
+            raise GraphQLError(
+                f"Instance '{app_label}.{model_name}' with id {object_id} not found."
             )
 
         nested_field_set = {
@@ -331,13 +389,17 @@ class FormQuery(graphene.ObjectType):
             for item in (nested_fields or [])
             if str(item or "").strip()
         }
-        instance = extractor._load_instance(
-            model,
-            object_id=object_id,
-            graphql_meta=get_graphql_meta(model),
-            include_nested=include_nested,
-            nested_field_set=nested_field_set,
-        )
+        instance = (
+            extractor._load_instance(
+                model,
+                object_id=object_id,
+                graphql_meta=get_graphql_meta(model),
+                include_nested=include_nested,
+                nested_field_set=nested_field_set,
+            )
+            if include_nested
+            else visible_instance
+        ) or visible_instance
         permission_snapshot = extractor.extract(
             app_label,
             model_name,
@@ -364,4 +426,5 @@ class FormQuery(graphene.ObjectType):
             nested_fields=nested_fields,
             runtime_overrides=runtime_overrides or [],
             instance=instance,
+            info=info,
         )

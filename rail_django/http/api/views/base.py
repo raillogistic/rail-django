@@ -24,13 +24,19 @@ class BaseAPIView(View):
     """Base class for API views with common functionality."""
 
     auth_required = False
+    ignore_schema_api_auth_setting = False
     rate_limit_enabled = False
     _json_body_cache_attr = "_rail_json_body_cache"
     _json_body_cache_set_attr = "_rail_json_body_cache_set"
 
     def dispatch(self, request: HttpRequest, *args, **kwargs):
         """Handle CORS and common headers."""
-        auth_required = self.auth_required and getattr(settings, "GRAPHQL_SCHEMA_API_AUTH_REQUIRED", True)
+        auth_setting_required = (
+            True
+            if self.ignore_schema_api_auth_setting
+            else getattr(settings, "GRAPHQL_SCHEMA_API_AUTH_REQUIRED", True)
+        )
+        auth_required = self.auth_required and auth_setting_required
         if auth_required and request.method != "OPTIONS":
             auth_response = self._authenticate_request(request)
             if auth_response is not None:
@@ -92,15 +98,9 @@ class BaseAPIView(View):
         token = parts[1]
         try:
             from rail_django.extensions.auth import JWTManager
-            from django.contrib.auth import get_user_model
-            payload = JWTManager.verify_token(token, expected_type="access")
-            if not payload: return self.error_response("Invalid or expired token", status=401)
-            user_id = payload.get("user_id") or payload.get("sub")
-            if not user_id: return self.error_response("Invalid token payload", status=401)
-            user = get_user_model().objects.filter(id=user_id, is_active=True).first()
-            if not user: return self.error_response("User not found or inactive", status=401)
-            request.user = user
-            request.jwt_payload = payload
+            session = JWTManager.authenticate(token)
+            if not session: return self.error_response("Invalid or expired token", status=401)
+            request.user, request.jwt_payload = session
             request.auth_method = "header_token"
             return None
         except Exception as exc:
@@ -113,7 +113,7 @@ class BaseAPIView(View):
 
     def json_response(self, data: dict[str, Any], status: int = 200) -> JsonResponse:
         """Create a JSON response."""
-        return JsonResponse({'timestamp': datetime.now().isoformat(), 'status': 'success' if 200 <= status < 300 else 'error', 'data': data}, status=status)
+        return JsonResponse({'timestamp': datetime.now().isoformat(), 'status': 'success' if 200 <= status < 300 else 'error', 'data': data}, status=status, json_dumps_params={'default': str})
 
     def error_response(self, message: str, status: int = 400, details: Optional[dict] = None) -> JsonResponse:
         """Create an error response."""
@@ -177,12 +177,17 @@ class BaseAPIView(View):
         except Exception: pass
         return None
 
+    def _is_admin(self, request: HttpRequest) -> bool:
+        return self._require_admin(request) is None
+
     def _require_admin(self, request: HttpRequest) -> Optional[JsonResponse]:
         """Ensure the request is authenticated and authorized for management actions."""
         if not getattr(settings, "GRAPHQL_SCHEMA_API_AUTH_REQUIRED", True): return None
         user = getattr(request, "user", None)
         if not user or not getattr(user, "is_authenticated", False): return self.error_response("Authentication required", status=401)
-        if getattr(user, "is_superuser", False) or getattr(user, "is_staff", False): return None
+        if getattr(user, "is_superuser", False): return None
+        # Writing schema settings can turn authentication off: staff status is not enough.
+        if request.method in {"GET", "HEAD"} and getattr(user, "is_staff", False): return None
         required_perms = getattr(settings, "GRAPHQL_SCHEMA_API_REQUIRED_PERMISSIONS", ["rail_django.manage_schema"])
         if required_perms and not any(user.has_perm(perm) for perm in required_perms): return self.error_response("Admin permissions required", status=403)
         return None

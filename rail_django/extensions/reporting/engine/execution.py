@@ -283,11 +283,15 @@ class ExecutionMixin:
         allowed_where_fields = {dim.field for dim in dimensions if dim.field} | {
             metric.field for metric in metrics if metric.field
         }
-        queryset, applied_filters, where_warnings = self._apply_where(
-            queryset,
-            where=where,
-            quick_search=quick_search,
-            allowed_fields=allowed_where_fields,
+        queryset, annotations, applied_filters, where_warnings = (
+            self._prepare_aggregation(
+                queryset,
+                where=where,
+                quick_search=quick_search,
+                dimensions=dimensions,
+                metrics=metrics,
+                allowed_fields=allowed_where_fields,
+            )
         )
         warnings.extend(where_warnings)
 
@@ -305,10 +309,6 @@ class ExecutionMixin:
             dim.name: self._dimension_expression(dim) for dim in alias_dimensions
         }
         alias_map = {dim.field: dim.name for dim in alias_dimensions}
-
-        annotations = self._build_annotations(
-            metrics, allowed_where_fields=allowed_where_fields
-        )
 
         fallback_fields: list[str] = []
         if simple_dimension_fields or alias_exprs:

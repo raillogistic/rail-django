@@ -4,7 +4,7 @@ Query analyzer for extracting optimization strategies.
 
 import logging
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Set, Type
+from typing import Any, Dict, List, Optional, Set, Type
 
 from django.core.exceptions import FieldDoesNotExist
 from django.db import models
@@ -82,8 +82,9 @@ class QueryAnalyzer:
         )
 
         # Calculate complexity and depth
-        result.complexity_score = self._calculate_complexity(info)
-        result.depth = self._calculate_depth(info)
+        result.depth, result.complexity_score = self._calculate_depth_and_complexity(
+            info
+        )
 
         # Estimate number of queries without optimization
         result.estimated_queries = self._estimate_query_count(
@@ -130,6 +131,8 @@ class QueryAnalyzer:
         """Extract requested fields from GraphQL query including nested fields."""
         requested_fields: set[str] = set()
         fragments = getattr(info, "fragments", {}) or {}
+        # Nested fragments that repeat each other would otherwise double the work per level.
+        seen: set[tuple[str, str]] = set()
 
         def collect(selection_set, parent_path=""):
             if not selection_set or not getattr(selection_set, "selections", None):
@@ -156,8 +159,10 @@ class QueryAnalyzer:
                 elif isinstance(selection, InlineFragmentNode):
                     collect(selection.selection_set, parent_path)
                 elif isinstance(selection, FragmentSpreadNode):
-                    fragment = fragments.get(selection.name.value)
-                    if fragment:
+                    name = selection.name.value
+                    fragment = fragments.get(name)
+                    if fragment and (name, parent_path) not in seen:
+                        seen.add((name, parent_path))
                         collect(fragment.selection_set, parent_path)
 
         try:
@@ -251,31 +256,68 @@ class QueryAnalyzer:
 
         return None, None
 
-    def _walk_selection_set(
+    def _measure_selection(
         self,
         selection_set,
         fragments: dict[str, Any],
         depth: int,
-        on_field: Callable[[FieldNode, int], None],
-    ) -> None:
-        if not selection_set or not getattr(selection_set, "selections", None):
-            return
-
-        for selection in selection_set.selections:
+        memo: dict[tuple[str, int], tuple[int, int]],
+        variables: Optional[dict[str, Any]] = None,
+        active_fragments: Optional[set[str]] = None,
+    ) -> tuple[int, int]:
+        """Return (deepest level, complexity), guarding cyclic fragments and directives."""
+        deepest = complexity = 0
+        vars_dict = variables or {}
+        active = active_fragments if active_fragments is not None else set()
+        for selection in getattr(selection_set, "selections", None) or ():
+            skip = get_directive_values(GraphQLSkipDirective, selection, vars_dict)
+            include = get_directive_values(GraphQLIncludeDirective, selection, vars_dict)
+            if (skip and skip.get("if")) or (include is not None and not include.get("if")):
+                continue
             if isinstance(selection, FieldNode):
-                on_field(selection, depth)
-                if selection.selection_set:
-                    self._walk_selection_set(
-                        selection.selection_set, fragments, depth + 1, on_field
-                    )
-            elif isinstance(selection, InlineFragmentNode):
-                self._walk_selection_set(
-                    selection.selection_set, fragments, depth, on_field
+                within = depth <= self.config.max_query_depth
+                deepest = max(deepest, depth)
+                complexity += 1 + depth if within else 0
+                part = self._measure_selection(
+                    selection.selection_set,
+                    fragments,
+                    depth + 1,
+                    memo,
+                    vars_dict,
+                    active,
                 )
-            elif isinstance(selection, FragmentSpreadNode):
-                fragment = fragments.get(selection.name.value)
-                if fragment:
-                    self._walk_selection_set(fragment.selection_set, fragments, depth, on_field)
+            elif isinstance(selection, InlineFragmentNode):
+                part = self._measure_selection(
+                    selection.selection_set,
+                    fragments,
+                    depth,
+                    memo,
+                    vars_dict,
+                    active,
+                )
+            else:
+                frag_name = selection.name.value
+                if frag_name in active:
+                    continue
+                key = (frag_name, depth)
+                if key not in memo:
+                    fragment = fragments.get(frag_name)
+                    active.add(frag_name)
+                    try:
+                        memo[key] = self._measure_selection(
+                            getattr(fragment, "selection_set", None),
+                            fragments,
+                            depth,
+                            memo,
+                            vars_dict,
+                            active,
+                        )
+                    finally:
+                        active.discard(frag_name)
+                part = memo[key]
+            deepest = max(deepest, part[0])
+            complexity += part[1]
+        return deepest, complexity
 
     def _get_select_related_fields(
         self,
@@ -393,44 +435,31 @@ class QueryAnalyzer:
 
         return self._remove_subsumed_paths(self._dedupe_paths(prefetch_related))
 
-    def _calculate_complexity(self, info: GraphQLResolveInfo) -> int:
-        """Calculate query complexity score."""
-        complexity = 0
-
-        def count_field(field: FieldNode, depth: int) -> None:
-            nonlocal complexity
-            if depth > self.config.max_query_depth:
-                return
-            complexity += 1 + depth
-
+    def _calculate_depth_and_complexity(
+        self, info: GraphQLResolveInfo
+    ) -> tuple[int, int]:
+        """Calculate the maximum query depth and its complexity score."""
+        fragments = getattr(info, "fragments", {}) or {}
+        variables = getattr(info, "variable_values", None) or {}
+        memo: dict[tuple[str, int], tuple[int, int]] = {}
         try:
-            fragments = getattr(info, "fragments", {}) or {}
-            for node in info.field_nodes or []:
-                if node.selection_set:
-                    self._walk_selection_set(node.selection_set, fragments, 1, count_field)
+            parts = [
+                self._measure_selection(
+                    getattr(node, "selection_set", None),
+                    fragments,
+                    1,
+                    memo,
+                    variables,
+                )
+                for node in info.field_nodes or []
+            ]
         except Exception as e:
-            logger.warning(f"Failed to calculate query complexity: {e}")
-            complexity = 1
-
-        return complexity
-
-    def _calculate_depth(self, info: GraphQLResolveInfo) -> int:
-        """Calculate maximum query depth."""
-        max_depth = 0
-
-        def update_depth(field: FieldNode, depth: int) -> None:
-            nonlocal max_depth
-            max_depth = max(max_depth, depth)
-
-        try:
-            fragments = getattr(info, "fragments", {}) or {}
-            for node in info.field_nodes or []:
-                if node.selection_set:
-                    self._walk_selection_set(node.selection_set, fragments, 1, update_depth)
-            return max_depth or 1
-        except Exception as e:
-            logger.warning(f"Failed to calculate query depth: {e}")
-            return 1
+            logger.warning(f"Failed to measure query: {e}")
+            return 1, 1
+        return (
+            max((part[0] for part in parts), default=0) or 1,
+            sum(part[1] for part in parts),
+        )
 
     def _estimate_query_count(
         self,
@@ -462,20 +491,7 @@ class QueryAnalyzer:
         *,
         model_relative=False,
     ) -> list[str]:
-        """Extract concrete model column names for ``QuerySet.only()``.
-
-        Inspects the GraphQL selection set and maps top-level field names
-        back to concrete Django model fields.  Relation fields are
-        converted to their ``attname`` (e.g. ``author`` → ``author_id``)
-        so that ``only()`` doesn't trigger a join.
-
-        The primary key is always included to guarantee correct ORM
-        behaviour.
-
-        Returns:
-            List of concrete column names, or empty list if extraction
-            is impossible (in which case the caller should skip ``only()``).
-        """
+        """Extract concrete model column names for ``QuerySet.only()``."""
         normalized = (
             requested_fields
             if model_relative
@@ -484,38 +500,87 @@ class QueryAnalyzer:
         if not normalized:
             return []
 
-        # Collect top-level field names (first segment only)
-        top_level_names: set[str] = set()
-        for field_path in normalized:
-            top_level_names.add(field_path.split("__", 1)[0])
+        try:
+            from ...core.meta import get_model_graphql_meta
+
+            graphql_meta = get_model_graphql_meta(model)
+            if getattr(graphql_meta, "_operation_guards", None) or getattr(
+                graphql_meta, "_field_guards", None
+            ):
+                return []
+            access_cfg = getattr(graphql_meta, "access", None)
+            if getattr(access_cfg, "guards", None) or getattr(access_cfg, "operations", None):
+                return []
+        except Exception:
+            pass
 
         concrete_names: list[str] = []
         pk_name = model._meta.pk.attname if model._meta.pk else "id"
         concrete_names.append(pk_name)
 
-        for field_name in top_level_names:
-            try:
+        try:
+            from ...extensions.multitenancy import get_tenant_field_config
+
+            tenant_cfg = get_tenant_field_config(model, schema_name=self.schema_name)
+            if tenant_cfg and getattr(tenant_cfg, "field_name", None):
                 try:
-                    field = model._meta.get_field(field_name)
+                    t_field = model._meta.get_field(tenant_cfg.field_name)
+                    if getattr(t_field, "concrete", False) and hasattr(t_field, "attname"):
+                        concrete_names.append(t_field.attname)
                 except FieldDoesNotExist:
-                    field = model._meta.get_field(to_snake_case(field_name))
-            except FieldDoesNotExist:
-                # Computed/property/reverse — not a concrete field; skip.
-                # If the selection includes non-concrete fields we cannot
-                # safely use only() because the property may access any
-                # number of columns.  Return empty to fall back to SELECT *.
-                return []
+                    pass
+        except Exception:
+            pass
 
-            if not getattr(field, "concrete", False):
-                continue
+        for field_path in normalized:
+            parts = field_path.split("__")
+            current_model = model
+            relation_prefix: list[str] = []
+            for idx, part in enumerate(parts):
+                try:
+                    try:
+                        field = current_model._meta.get_field(part)
+                    except FieldDoesNotExist:
+                        field = current_model._meta.get_field(to_snake_case(part))
+                except FieldDoesNotExist:
+                    return []
 
-            # Use attname for FK/O2O fields to avoid triggering lazy load
-            if getattr(field, "is_relation", False) and hasattr(field, "attname"):
-                concrete_names.append(field.attname)
-            else:
-                concrete_names.append(field.attname)
+                is_last = idx == len(parts) - 1
+                is_single_rel = isinstance(field, (ForeignKey, OneToOneField)) or bool(
+                    getattr(field, "one_to_one", False) and getattr(field, "is_relation", False)
+                )
 
-        # Deduplicate while preserving order
+                if not getattr(field, "concrete", False):
+                    if is_single_rel and not is_last:
+                        related_model = getattr(field, "related_model", None)
+                        if related_model is None:
+                            return []
+                        relation_prefix.append(field.name)
+                        rel_pk = related_model._meta.pk.attname if related_model._meta.pk else "id"
+                        concrete_names.append("__".join([*relation_prefix, rel_pk]))
+                        current_model = related_model
+                        continue
+                    if is_single_rel and is_last:
+                        return []
+                    break
+
+                if is_single_rel and not is_last:
+                    related_model = getattr(field, "related_model", None)
+                    if related_model is None:
+                        return []
+                    concrete_names.append("__".join([*relation_prefix, field.attname]))
+                    relation_prefix.append(field.name)
+                    rel_pk = related_model._meta.pk.attname if related_model._meta.pk else "id"
+                    concrete_names.append("__".join([*relation_prefix, rel_pk]))
+                    current_model = related_model
+                    continue
+
+                col_name = field.attname
+                concrete_names.append(
+                    "__".join([*relation_prefix, col_name]) if relation_prefix else col_name
+                )
+                break
+
         seen: set[str] = set()
         unique: list[str] = []
         for name in concrete_names:

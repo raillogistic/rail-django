@@ -171,15 +171,47 @@ class QueryFilterPipeline:
         Returns:
             SavedFilter instance or None
         """
+        from ...config_proxy import get_setting
         from ...saved_filter import SavedFilter
 
         user = getattr(self.context.info.context, "user", None)
-        q = models.Q(model_name=self.context.model.__name__)
+        model = self.context.model
+        model_label = getattr(getattr(model, "_meta", None), "label_lower", None)
+        if model_label:
+            q = models.Q(model_name=model_label) | models.Q(model_name=model.__name__)
+        else:
+            q = models.Q(model_name=model.__name__)
+
+        shared_q = models.Q(is_shared=True)
+        if get_setting("multitenancy_settings.enabled", False, self.context.schema_name):
+            try:
+                from ...extensions.multitenancy import (
+                    get_tenant_field_config,
+                    resolve_tenant_id,
+                )
+
+                tenant_id = resolve_tenant_id(
+                    getattr(self.context.info, "context", None),
+                    schema_name=self.context.schema_name,
+                )
+                creator_model = SavedFilter._meta.get_field("created_by").related_model
+                creator_tenant = get_tenant_field_config(
+                    creator_model, schema_name=self.context.schema_name
+                )
+                if tenant_id is not None and creator_tenant is not None:
+                    shared_q &= models.Q(
+                        **{f"created_by__{creator_tenant.path}": tenant_id}
+                    )
+                elif tenant_id is not None:
+                    # Without tenant scoping on User/SavedFilter, restrict shared filters to same user if required
+                    shared_q &= models.Q(created_by=user) if (user and getattr(user, "is_authenticated", False)) else models.Q(pk__in=[])
+            except Exception:
+                pass
 
         if user and getattr(user, "is_authenticated", False):
-            q &= models.Q(is_shared=True) | models.Q(created_by=user)
+            q &= shared_q | models.Q(created_by=user)
         else:
-            q &= models.Q(is_shared=True)
+            q &= shared_q
 
         visible = SavedFilter.objects.filter(q)
         if str(name_or_id).isdigit():
@@ -190,17 +222,28 @@ class QueryFilterPipeline:
 
     def _update_usage_stats(self, saved) -> None:
         """
-        Update saved filter usage statistics.
+        Update saved filter usage statistics when enabled.
 
         Args:
             saved: SavedFilter instance
         """
+        from ...config_proxy import get_setting
         from ...saved_filter import SavedFilter
 
-        SavedFilter.objects.filter(pk=saved.pk).update(
-            use_count=models.F("use_count") + 1,
-            last_used_at=models.functions.Now()
-        )
+        if not get_setting(
+            "query_settings.track_saved_filter_usage",
+            True,
+            schema_name=self.context.schema_name,
+        ):
+            return
+
+        try:
+            SavedFilter.objects.filter(pk=saved.pk).update(
+                use_count=models.F("use_count") + 1,
+                last_used_at=models.functions.Now(),
+            )
+        except Exception as exc:
+            logger.debug("Skipping SavedFilter usage stats update: %s", exc)
 
     def _apply_presets(self) -> None:
         """Apply filter presets."""
@@ -251,6 +294,7 @@ class QueryFilterPipeline:
                 where,
                 self.context.model,
                 user=getattr(self.context.info.context, "user", None),
+                info=self.context.info,
             )
         return queryset
 
@@ -393,7 +437,9 @@ class QueryOrderingHelper:
         has_prop_ordering = False
         uncapped_total = None
 
-        normalized = self.qg._normalize_ordering_specs(order_by, self.ordering_config)
+        normalized = self.qg._normalize_ordering_specs(
+            order_by, self.ordering_config, model=self.model
+        )
         if info is not None:
             from ...security.field_permissions import check_paths_readable
 

@@ -16,6 +16,7 @@ from .steps.normalization import (
     RelationOperationProcessingStep,
     ReadOnlyFieldFilterStep,
 )
+from .steps.updated_by import UpdatedByStep
 from .steps.validation import (
     InputValidationStep,
     NestedLimitValidationStep,
@@ -201,6 +202,7 @@ class PipelineBuilder:
             RelationOperationProcessingStep(),
             ReadOnlyFieldFilterStep(),
             TenantInjectionStep(tenant_applicator),
+            UpdatedByStep(),
             InputValidationStep(input_validator),
             NestedLimitValidationStep(nested_handler),
             NestedDataValidationStep(nested_handler),

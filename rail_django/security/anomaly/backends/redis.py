@@ -1,5 +1,6 @@
 import time
 import logging
+import uuid
 from typing import Optional, Tuple
 from django.conf import settings
 
@@ -20,10 +21,13 @@ class RedisAnomalyBackend:
     def _get_default_client(self):
         try:
             import redis
+            # Checked on every request: an unreachable server must not hold it up.
+            limits = {"socket_connect_timeout": 0.5, "socket_timeout": 0.5}
             url = getattr(settings, "SECURITY_REDIS_URL", None)
             if url:
-                return redis.from_url(url)
+                return redis.from_url(url, **limits)
             return redis.Redis(
+                **limits,
                 host=getattr(settings, "SECURITY_REDIS_HOST", "localhost"),
                 port=getattr(settings, "SECURITY_REDIS_PORT", 6379),
                 db=getattr(settings, "SECURITY_REDIS_DB", 0),
@@ -54,8 +58,9 @@ class RedisAnomalyBackend:
         pipe = self.redis.pipeline()
         # Remove old entries outside window
         pipe.zremrangebyscore(full_key, 0, window_start)
-        # Add current timestamp
-        pipe.zadd(full_key, {str(now): now})
+        # Add current timestamp with unique suffix so concurrent hits do not overwrite
+        member = f"{now}:{uuid.uuid4().hex}"
+        pipe.zadd(full_key, {member: now})
         # Count entries in window
         pipe.zcard(full_key)
         # Set expiry

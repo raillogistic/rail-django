@@ -3,7 +3,10 @@ import shutil
 from pathlib import Path
 
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.test import Client, TestCase, override_settings
+
+from test_app.models import Document
 
 
 @override_settings(
@@ -26,7 +29,7 @@ class ProtectedMediaApiTest(TestCase):
         self.assertEqual(payload["status"], "error")
         self.assertIn("Authentication required", payload["data"]["message"])
 
-    def test_serves_media_file_for_authenticated_session(self):
+    def test_serves_media_file_to_a_user_who_may_read_its_record(self):
         media_root = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, media_root, True)
         media_dir = Path(media_root)
@@ -34,10 +37,17 @@ class ProtectedMediaApiTest(TestCase):
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"%PDF-1.4 test payload")
 
+        Document.objects.create(title="Report", attachment="documents/report.pdf")
+
         with override_settings(MEDIA_ROOT=media_root):
             self.client.force_login(self.user)
+            refused = self.client.get("/api/v1/media/documents/report.pdf")
+            self.user.user_permissions.add(
+                Permission.objects.get(codename="view_document")
+            )
             response = self.client.get("/api/v1/media/documents/report.pdf")
 
+        self.assertEqual(refused.status_code, 404)
         self.assertEqual(response.status_code, 200)
         self.assertEqual(
             response.get("Content-Disposition"),

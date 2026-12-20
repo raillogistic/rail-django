@@ -27,8 +27,24 @@ class RailSubscription(graphene.ObjectType):
     Replaces channels_graphql_ws.Subscription to remove dependency.
     """
     
-    # Marker object to indicate a broadcast should be skipped for a specific client
-    SKIP = object()
+    @classmethod
+    def as_field(cls, args: dict[str, graphene.Argument]) -> graphene.Field:
+        """
+        Build the schema field.
+
+        The consumer runs it twice: ``subscribe`` returns the groups to listen to, then
+        ``publish`` returns the data for this user, or None to send nothing.
+        """
+
+        def resolver(root, info, **kwargs):
+            context = info.context
+            if getattr(context, "is_subscription", False):
+                context.subscription_groups.update(cls.subscribe(root, info, **kwargs))
+            elif getattr(context, "is_publication", False):
+                return cls.publish(root, info, **kwargs)
+            return None
+
+        return graphene.Field(cls, args=args, resolver=resolver)
 
     @classmethod
     def broadcast(cls, group: str, payload: Any) -> None:

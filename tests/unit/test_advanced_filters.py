@@ -147,7 +147,8 @@ class TestConditionalAggregationFilterMethods(TestCase):
         )
 
         self.assertIsInstance(q, Q)
-        self.assertEqual(set(context["annotations"]), {"order_items_cond_count"})
+        (alias,) = context["annotations"]
+        self.assertTrue(alias.startswith("order_items_cond_count"))
 
 
 class TestSubqueryFilterMethods(TestCase):

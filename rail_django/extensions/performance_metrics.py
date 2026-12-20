@@ -10,9 +10,10 @@ This module provides comprehensive performance monitoring including:
 """
 
 import logging
+import re
 import statistics
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from threading import Lock
@@ -93,20 +94,36 @@ class SlowQueryAlert:
     database_queries: int = 0
 
 
+_BLOCK_STRING_LITERAL_RE = re.compile(r'"""[\s\S]*?"""')
+_STRING_LITERAL_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_LONG_NUMBER_LITERAL_RE = re.compile(r'(?<=[:\[,\s])-?\d+(?:\.\d+)?')
+
+
+def _sanitize_query_text(query_text: str) -> str:
+    """Strip inline GraphQL string/number literals before retaining query text."""
+    text = str(query_text or "")
+    text = _BLOCK_STRING_LITERAL_RE.sub('"""***"""', text)
+    text = _STRING_LITERAL_RE.sub('"***"', text)
+    text = _LONG_NUMBER_LITERAL_RE.sub("0", text)
+    return text
+
+
 class PerformanceMetricsCollector:
     """Collecteur de métriques de performance avancées."""
 
     def __init__(self,
                  max_history_size: int = 10000,
                  slow_query_threshold: float = 1.0,
-                 complex_query_threshold: int = 100):
+                 complex_query_threshold: int = 100,
+                 max_unique_queries: int = 2000):
         self.max_history_size = max_history_size
         self.slow_query_threshold = slow_query_threshold
         self.complex_query_threshold = complex_query_threshold
+        self.max_unique_queries = max(1, int(max_unique_queries))
 
         # Stockage des métriques
         self.execution_history: deque = deque(maxlen=max_history_size)
-        self.query_frequency: dict[str, QueryFrequencyStats] = {}
+        self.query_frequency: OrderedDict[str, QueryFrequencyStats] = OrderedDict()
         self.slow_query_alerts: deque = deque(maxlen=1000)
 
         # Analyseur de complexité
@@ -116,7 +133,7 @@ class PerformanceMetricsCollector:
         self._lock = Lock()
 
         # Cache pour les distributions
-        self._distribution_cache = {}
+        self._distribution_cache: OrderedDict[str, PerformanceDistribution] = OrderedDict()
         self._cache_expiry = {}
 
     def record_query_execution(self,
@@ -129,49 +146,38 @@ class PerformanceMetricsCollector:
                                memory_usage_mb: float = 0.0,
                                error_message: Optional[str] = None) -> None:
         """Enregistre l'exécution d'une requête."""
+        # Sanitize, hash, parse, and analyze outside self._lock.
+        sanitized_query_text = _sanitize_query_text(query_text)
+        query_hash = self._generate_query_hash(sanitized_query_text)
+        query_name = self._extract_query_name(sanitized_query_text)
+        depth, complexity = self.complexity_analyzer.analyze_query(sanitized_query_text)
+
+        is_slow = execution_time > self.slow_query_threshold
+        is_complex = complexity > self.complex_query_threshold
+
+        metrics = QueryExecutionMetrics(
+            query_hash=query_hash,
+            query_name=query_name,
+            query_text=sanitized_query_text,
+            execution_time=execution_time,
+            timestamp=datetime.now(timezone.utc),
+            user_id=user_id,
+            query_depth=depth,
+            query_complexity=complexity,
+            database_queries=database_queries,
+            cache_hits=cache_hits,
+            cache_misses=cache_misses,
+            memory_usage_mb=memory_usage_mb,
+            error_message=error_message,
+            is_slow_query=is_slow,
+            is_complex_query=is_complex
+        )
 
         with self._lock:
-            # Générer un hash pour identifier la requête
-            query_hash = self._generate_query_hash(query_text)
-            query_name = self._extract_query_name(query_text)
-
-            # Analyser la complexité
-            depth, complexity = self.complexity_analyzer.analyze_query(query_text)
-
-            # Déterminer si c'est une requête lente ou complexe
-            is_slow = execution_time > self.slow_query_threshold
-            is_complex = complexity > self.complex_query_threshold
-
-            # Créer les métriques d'exécution
-            metrics = QueryExecutionMetrics(
-                query_hash=query_hash,
-                query_name=query_name,
-                query_text=query_text,
-                execution_time=execution_time,
-                timestamp=datetime.now(timezone.utc),
-                user_id=user_id,
-                query_depth=depth,
-                query_complexity=complexity,
-                database_queries=database_queries,
-                cache_hits=cache_hits,
-                cache_misses=cache_misses,
-                memory_usage_mb=memory_usage_mb,
-                error_message=error_message,
-                is_slow_query=is_slow,
-                is_complex_query=is_complex
-            )
-
-            # Ajouter à l'historique
             self.execution_history.append(metrics)
-
-            # Mettre à jour les statistiques de fréquence
             self._update_frequency_stats(metrics)
-
-            # Générer une alerte si nécessaire
             if is_slow:
                 self._generate_slow_query_alert(metrics)
-
-            # Invalider le cache des distributions
             self._invalidate_distribution_cache()
 
     def get_execution_time_distribution(self,
@@ -180,14 +186,13 @@ class PerformanceMetricsCollector:
 
         cache_key = f"distribution_{time_window_minutes}"
 
-        # Vérifier le cache
-        if (cache_key in self._distribution_cache and
-            cache_key in self._cache_expiry and
-                datetime.now() < self._cache_expiry[cache_key]):
-            return self._distribution_cache[cache_key]
-
         with self._lock:
-            # Filtrer les métriques dans la fenêtre de temps
+            if (cache_key in self._distribution_cache and
+                cache_key in self._cache_expiry and
+                    datetime.now() < self._cache_expiry[cache_key]):
+                self._distribution_cache.move_to_end(cache_key)
+                return self._distribution_cache[cache_key]
+
             cutoff_time = datetime.now(timezone.utc) - timedelta(minutes=time_window_minutes)
             recent_metrics = [
                 m for m in self.execution_history
@@ -197,11 +202,9 @@ class PerformanceMetricsCollector:
             if not recent_metrics:
                 return PerformanceDistribution()
 
-            # Extraire les temps d'exécution
             execution_times = [m.execution_time for m in recent_metrics]
             execution_times.sort()
 
-            # Calculer les percentiles
             distribution = PerformanceDistribution(
                 p50=statistics.median(execution_times),
                 p75=self._percentile(execution_times, 75),
@@ -214,7 +217,9 @@ class PerformanceMetricsCollector:
                 total_requests=len(execution_times)
             )
 
-            # Mettre en cache
+            while len(self._distribution_cache) >= 64:
+                evicted_key, _ = self._distribution_cache.popitem(last=False)
+                self._cache_expiry.pop(evicted_key, None)
             self._distribution_cache[cache_key] = distribution
             self._cache_expiry[cache_key] = datetime.now() + timedelta(minutes=5)
 
@@ -295,11 +300,15 @@ class PerformanceMetricsCollector:
         query_hash = metrics.query_hash
 
         if query_hash not in self.query_frequency:
+            while len(self.query_frequency) >= self.max_unique_queries:
+                self.query_frequency.popitem(last=False)
             self.query_frequency[query_hash] = QueryFrequencyStats(
                 query_hash=query_hash,
                 query_name=metrics.query_name,
                 query_text=metrics.query_text
             )
+        else:
+            self.query_frequency.move_to_end(query_hash)
 
         stats = self.query_frequency[query_hash]
         stats.call_count += 1

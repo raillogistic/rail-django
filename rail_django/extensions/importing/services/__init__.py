@@ -1,6 +1,6 @@
 """Service layer for import lifecycle orchestration."""
 
-from .access_control import require_import_access
+from .access_control import require_batch_access, require_import_access
 from .audit_log import log_import_event
 from .batch_service import (
     create_import_batch,
@@ -18,6 +18,7 @@ from .simulation_service import run_simulation
 from .template_resolver import resolve_template_descriptor
 
 __all__ = [
+    "require_batch_access",
     "require_import_access",
     "log_import_event",
     "create_import_batch",

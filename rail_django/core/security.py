@@ -16,7 +16,7 @@ from .services import get_rate_limiter as get_unified_rate_limiter
 from ..security.validation import InputValidator as UnifiedInputValidator
 from ..config_proxy import get_setting
 from ..security.rbac import role_manager
-from ..utils.network import is_trusted_proxy
+from ..utils.network import get_client_ip, get_trusted_proxies
 from .runtime_settings import RuntimeSettings
 
 logger = logging.getLogger(__name__)
@@ -28,39 +28,18 @@ DEFAULT_INTROSPECTION_ROLES = ["admin", "developer"]
 
 
 def _get_trusted_proxy_addresses() -> list[str]:
-    raw = getattr(settings, "RAIL_DJANGO_TRUSTED_PROXIES", [])
-    if raw is None:
-        return []
-    if isinstance(raw, (list, tuple, set)):
-        return [str(proxy).strip() for proxy in raw if str(proxy).strip()]
-    value = str(raw).strip()
-    return [value] if value else []
+    return get_trusted_proxies()
 
 
 def _extract_client_ip_from_request(request: Any) -> str:
-    meta = getattr(request, "META", {}) or {}
-    remote_addr = (meta.get("REMOTE_ADDR", "") or "").strip()
-    forwarded = (meta.get("HTTP_X_FORWARDED_FOR", "") or "").strip()
-    real_ip = (meta.get("HTTP_X_REAL_IP", "") or "").strip()
-
-    trusted_proxies = _get_trusted_proxy_addresses()
-    if (
-        remote_addr
-        and trusted_proxies
-        and is_trusted_proxy(remote_addr, trusted_proxies)
-    ):
-        if forwarded:
-            candidate = forwarded.split(",", 1)[0].strip()
-            if candidate:
-                return candidate
-        if real_ip:
-            return real_ip
-
-    if remote_addr:
-        return remote_addr
-    if real_ip:
-        return real_ip
-    return "unknown"
+    return (
+        get_client_ip(
+            request,
+            trusted_proxies=_get_trusted_proxy_addresses(),
+            default="unknown",
+        )
+        or "unknown"
+    )
 
 
 class AuthenticationManager:
@@ -88,9 +67,9 @@ class AuthenticationManager:
             return request.user
 
         # Check token authentication
-        auth_header = request.META.get('HTTP_AUTHORIZATION', '')
-        if auth_header.startswith('Bearer '):
-            token = auth_header.split(' ')[1]
+        auth_header = request.META.get('HTTP_AUTHORIZATION', '').strip()
+        if auth_header.lower().startswith('bearer '):
+            token = auth_header.split(None, 1)[1]
             user = self._authenticate_token(token)
             if user:
                 return user
@@ -98,11 +77,12 @@ class AuthenticationManager:
         return AnonymousUser()
 
     def _authenticate_token(self, token: str) -> Optional[Any]:
-        """Authenticate user by token."""
+        """Authenticate user by JWT access token."""
         try:
-            # This would integrate with your token authentication system
-            # For now, return None (not implemented)
-            return None
+            from ..extensions.auth.jwt import JWTManager
+
+            session = JWTManager.authenticate(token)
+            return session[0] if session else None
         except Exception as e:
             logger.warning(f"Token authentication failed: {e}")
             return None
@@ -147,12 +127,29 @@ class AuthorizationManager:
         if not self.settings.enable_field_permissions:
             return True
 
-        if isinstance(user, AnonymousUser):
+        if isinstance(user, AnonymousUser) or not getattr(user, "is_authenticated", False):
             return False
 
-        # Check Django permissions
-        permission_name = f"{model_name.lower()}.{action}_{field_name}"
-        return user.has_perm(permission_name)
+        action_map = {"read": "view", "write": "change", "update": "change", "create": "add", "delete": "delete"}
+        perm_action = action_map.get(str(action or "read").lower(), str(action).lower())
+        raw_model = str(model_name or "")
+        if "." in raw_model:
+            app_label, model_slug = raw_model.lower().split(".", 1)
+            permission_name = f"{app_label}.{perm_action}_{model_slug}"
+            return bool(user.has_perm(permission_name))
+        from ..security.field_permissions import FieldContext, FieldAccessLevel, field_permission_manager
+
+        access = field_permission_manager.get_field_access_level(
+            FieldContext(
+                user=user,
+                field_name=field_name,
+                operation_type=action,
+                model_class=None,
+            )
+        )
+        if action in ("write", "update", "create", "delete"):
+            return access in (FieldAccessLevel.WRITE, FieldAccessLevel.ADMIN)
+        return access != FieldAccessLevel.NONE
 
     def check_object_permission(
         self, user: Any, obj: Any, action: str = "read"
@@ -178,15 +175,9 @@ class AuthorizationManager:
         model_name = obj._meta.model_name
         permission_name = f"{obj._meta.app_label}.{action}_{model_name}"
 
-        # Basic permission check
-        if not user.has_perm(permission_name):
-            return False
-
-        # Object-level permission check (if using django-guardian or similar)
-        if hasattr(user, 'has_perm') and hasattr(obj, '_meta'):
-            return user.has_perm(permission_name, obj)
-
-        return True
+        # Django's own backend answers False for any object; only backends such as
+        # django-guardian grant rights on one record.
+        return user.has_perm(permission_name) or user.has_perm(permission_name, obj)
 
     def require_permission(self, permission: str):
         """Decorator to require specific permission for GraphQL resolvers."""

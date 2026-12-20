@@ -549,6 +549,7 @@ def test_method_mutation_decodes_global_id():
             username="method_global_id_user",
             password="pass12345",
         )
+        user.user_permissions.add(Permission.objects.get(codename="change_category"))
         generator = MutationGenerator(TypeGenerator())
         method_info = ModelIntrospector(Category).get_model_methods()["activate"]
         mutation_class = generator.generate_method_mutation(Category, method_info)

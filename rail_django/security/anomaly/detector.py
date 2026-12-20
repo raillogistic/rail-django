@@ -48,13 +48,16 @@ class AnomalyDetector:
     def check_login_failure(
         self,
         client_ip: str,
-        username: Optional[str] = None
+        username: Optional[str] = None,
+        allow_block: bool = True,
     ) -> DetectionResult:
         """
         Check for brute force login attempts.
 
-        Call this after each failed login attempt.
+        Call this after each failed login attempt. ``allow_block=False`` reports the
+        attempts without blocking an address that several people share.
         """
+        auto_block = self.auto_block_enabled and allow_block
         # Check if already blocked
         if self.backend.is_blocked(f"ip:{client_ip}"):
             return DetectionResult(
@@ -71,14 +74,14 @@ class AnomalyDetector:
         )
 
         if ip_count >= self.login_failure_ip_threshold:
-            if self.auto_block_enabled:
+            if auto_block:
                 self.backend.block(f"ip:{client_ip}", self.block_duration)
             return DetectionResult(
                 detected=True,
                 reason="ip_threshold_exceeded",
                 count=ip_count,
                 threshold=self.login_failure_ip_threshold,
-                should_block=self.auto_block_enabled,
+                should_block=auto_block,
                 block_duration=self.block_duration
             )
 

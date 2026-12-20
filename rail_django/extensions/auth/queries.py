@@ -196,12 +196,21 @@ def get_authenticated_user_type(base_type=None):
 
     if base_type is not None:
         existing_fields = set(getattr(base_type._meta, "fields", {}).keys())
+        base_model = getattr(base_type._meta, "model", None)
         meta_attrs = {
-            "model": getattr(base_type._meta, "model", None),
+            "model": base_model,
         }
         exclude = getattr(base_type._meta, "exclude", None)
         if exclude:
             meta_attrs["exclude"] = tuple(exclude)
+        elif existing_fields and base_model is not None:
+            model_field_names = {
+                f.name for f in base_model._meta.get_fields() if hasattr(f, "name")
+            }
+            preserved_fields = tuple(
+                sorted(name for name in existing_fields if name in model_field_names)
+            )
+            meta_attrs["fields"] = preserved_fields or ("id",)
         else:
             meta_attrs["fields"] = "__all__"
         if getattr(base_type._meta, "interfaces", None):

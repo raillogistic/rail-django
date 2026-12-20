@@ -43,6 +43,7 @@ from .access import (
     _build_template_context,
     authorize_template_access,
     evaluate_template_access,
+    find_request_instance,
 )
 from .rendering import render_pdf, render_template_html, get_pdf_renderer
 from .rendering.pdf import render_pdf_from_html
@@ -134,11 +135,26 @@ class PdfTemplateView(View):
         if rate_limit_response:
             return rate_limit_response
 
+        # Role and permission first: 404 is kept for records the user cannot see.
+        denial = authorize_template_access(request, template_def)
+        if denial:
+            self._log_template_event(
+                request, success=False, error_message="Forbidden",
+                template_def=template_def, template_path=template_path, pk=pk,
+            )
+            return denial
+
         instance: Optional[models.Model] = None
         if template_def.model:
             try:
-                instance = template_def.model.objects.get(pk=pk)
-            except template_def.model.DoesNotExist:
+                instance = find_request_instance(request, template_def.model, pk)
+            except (ValidationError, ValueError, TypeError):
+                self._log_template_event(
+                    request, success=False, error_message="Invalid primary key",
+                    template_def=template_def, template_path=template_path, pk=pk,
+                )
+                return JsonResponse({"error": "Invalid primary key", "pk": pk}, status=400)
+            if instance is None:
                 self._log_template_event(
                     request, success=False, error_message="Instance not found",
                     template_def=template_def, template_path=template_path, pk=pk,
@@ -148,12 +164,6 @@ class PdfTemplateView(View):
                      "model": template_def.model._meta.label, "pk": pk},
                     status=404,
                 )
-            except (ValidationError, ValueError, TypeError):
-                self._log_template_event(
-                    request, success=False, error_message="Invalid primary key",
-                    template_def=template_def, template_path=template_path, pk=pk,
-                )
-                return JsonResponse({"error": "Invalid primary key", "pk": pk}, status=400)
 
         denial = authorize_template_access(request, template_def, instance)
         if denial:
@@ -165,9 +175,14 @@ class PdfTemplateView(View):
 
         client_data = _extract_client_data(request, template_def)
         setattr(request, "rail_template_client_data", client_data)
-        merge_pks = (
-            self._parse_merge_pks(request, pk) if template_def.model else [str(pk)]
-        )
+        try:
+            merge_pks = (
+                self._parse_merge_pks(request, pk, template_def=template_def)
+                if template_def.model
+                else [str(pk)]
+            )
+        except ValueError as exc:
+            return JsonResponse({"error": str(exc)}, status=400)
         is_multi_render = template_def.model and len(merge_pks) > 1
 
         if self._parse_async_request(request):
@@ -221,11 +236,29 @@ class PdfTemplateView(View):
 
         try:
             if is_multi_render:
+                from django.conf import settings as django_settings
+                from ...generators.related_access import get_visible_queryset
+                from ..exporting.security import export_resolve_info
+
+                schema_name = getattr(request, "schema_name", None) or "default"
+                visible_qs = get_visible_queryset(
+                    export_resolve_info(request),
+                    template_def.model,
+                    schema_name=schema_name,
+                    operation="list",
+                )
+                try:
+                    fetched = {
+                        str(obj.pk): obj
+                        for obj in visible_qs.filter(pk__in=merge_pks)
+                    }
+                except (ValidationError, ValueError, TypeError):
+                    return JsonResponse({"error": "Invalid primary key"}, status=400)
+
                 contexts: list[dict[str, Any]] = []
                 for merge_pk in merge_pks:
-                    try:
-                        merge_instance = template_def.model.objects.get(pk=merge_pk)
-                    except template_def.model.DoesNotExist:
+                    merge_instance = fetched.get(str(merge_pk))
+                    if merge_instance is None:
                         return JsonResponse(
                             {
                                 "error": "Instance not found",
@@ -233,11 +266,6 @@ class PdfTemplateView(View):
                                 "pk": merge_pk,
                             },
                             status=404,
-                        )
-                    except (ValidationError, ValueError, TypeError):
-                        return JsonResponse(
-                            {"error": "Invalid primary key", "pk": merge_pk},
-                            status=400,
                         )
 
                     merge_denial = authorize_template_access(
@@ -299,7 +327,14 @@ class PdfTemplateView(View):
         )
         return response
 
-    def _parse_merge_pks(self, request: HttpRequest, fallback_pk: str) -> list[str]:
+    def _parse_merge_pks(
+        self,
+        request: HttpRequest,
+        fallback_pk: str,
+        template_def: Optional[TemplateDefinition] = None,
+    ) -> list[str]:
+        from django.conf import settings as django_settings
+
         raw_values = request.GET.getlist("merge_pks") or request.GET.getlist("mergePks")
         ordered: list[str] = []
         for raw_value in raw_values:
@@ -313,6 +348,15 @@ class PdfTemplateView(View):
             return [str(fallback_pk)]
         if str(fallback_pk) not in ordered:
             ordered.insert(0, str(fallback_pk))
+        max_merge = max(
+            1,
+            int(
+                (getattr(template_def, "config", None) or {}).get("max_merge_pks")
+                or getattr(django_settings, "RAIL_DJANGO_TEMPLATING_MAX_MERGE_PKS", 50)
+            ),
+        )
+        if len(ordered) > max_merge:
+            raise ValueError(f"Maximum {max_merge} merge records allowed.")
         return ordered
 
     def _parse_async_request(self, request: HttpRequest) -> bool:
@@ -482,8 +526,10 @@ class PdfTemplatePreviewView(View):
         instance: Optional[models.Model] = None
         if template_def.model:
             try:
-                instance = template_def.model.objects.get(pk=pk)
-            except (template_def.model.DoesNotExist, ValidationError, ValueError, TypeError):
+                instance = find_request_instance(request, template_def.model, pk)
+            except (ValidationError, ValueError, TypeError):
+                instance = None
+            if instance is None:
                 raise Http404("Instance not found")
         denial = authorize_template_access(request, template_def, instance)
         if denial:

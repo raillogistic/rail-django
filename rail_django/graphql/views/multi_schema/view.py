@@ -17,7 +17,7 @@ from django.http.request import RawPostDataException
 from django.utils.datastructures import MultiValueDict
 from django.utils.decorators import method_decorator
 from django.views.decorators.csrf import csrf_exempt
-from graphql import ExecutionResult, OperationDefinitionNode, OperationType, parse
+from graphql import ExecutionResult, OperationDefinitionNode, OperationType, parse, GraphQLError
 
 try:
     from graphene_django.views import GraphQLView, HttpError, HttpResponseBadRequest
@@ -33,9 +33,10 @@ from ..utils import (
     _is_test_graphql_endpoint_request,
 )
 from .authentication import AuthenticationMixin
-from .introspection import IntrospectionMixin
+from .introspection import INTROSPECTION_RE, IntrospectionMixin
 from .responses import ResponseMixin
 from ....utils.csrf import enforce_csrf_for_session_auth
+from ....core.errors import format_graphql_error
 from ....core.execution import RailExecutionContext
 
 logger = logging.getLogger(__name__)
@@ -222,6 +223,9 @@ class MultiSchemaGraphQLView(AuthenticationMixin, IntrospectionMixin, ResponseMi
             logger.exception(f"Error handling request for schema '{schema_name}': {e}")
             return self._error_response(str(e))
 
+    def format_error(self, error):
+        return format_graphql_error(error, getattr(self, "_schema_name", None))
+
     def _safe_request_body(self, request: HttpRequest) -> bytes | None:
         """Read request.body safely when it may already be consumed by multipart parsing."""
         try:
@@ -243,6 +247,24 @@ class MultiSchemaGraphQLView(AuthenticationMixin, IntrospectionMixin, ResponseMi
 
     def execute_graphql_request(self, request, data, query, variables, operation_name, show_graphiql=False):
         if not query: return super().execute_graphql_request(request, data, query, variables, operation_name, show_graphiql)
+        schema_name = self._get_schema_name(request)
+        if INTROSPECTION_RE.search(query):
+            schema_info = self._get_schema_info(schema_name)
+            if schema_info and not self._allow_introspection(request, schema_info):
+                return ExecutionResult(
+                    errors=[
+                        GraphQLError(
+                            "Introspection is disabled",
+                            extensions={"code": "INTROSPECTION_DISABLED"},
+                        )
+                    ]
+                )
+        # Every transport (batch, GET, multipart) ends here, so none can skip the allowlist.
+        from ....extensions.persisted_queries import resolve_persisted_query
+        resolution = resolve_persisted_query({"query": query}, schema_name=schema_name)
+        if resolution.has_error():
+            return ExecutionResult(errors=[GraphQLError(
+                resolution.error_message, extensions={"code": resolution.error_code})])
         cache_key = None
         if self._should_cache_introspection(request, query):
             schema_name = self._get_schema_name(request)
@@ -302,6 +324,23 @@ class MultiSchemaGraphQLView(AuthenticationMixin, IntrospectionMixin, ResponseMi
                 if self.batch:
                     if isinstance(request_json, list):
                         if not request_json: raise HttpError(HttpResponseBadRequest("Received an empty list in the batch request."))
+                        from ....config_proxy import get_setting
+
+                        schema_name = self._get_schema_name(request)
+                        max_batch = int(
+                            get_setting(
+                                "security_settings.max_batch_size",
+                                10,
+                                schema_name=schema_name,
+                            )
+                            or 10
+                        )
+                        if max_batch > 0 and len(request_json) > max_batch:
+                            raise HttpError(
+                                HttpResponseBadRequest(
+                                    f"Batch request exceeds maximum size of {max_batch}."
+                                )
+                            )
                         return request_json
                     if isinstance(request_json, dict): return request_json
                     raise HttpError(HttpResponseBadRequest("Batch requests should receive a list or object payload."))

@@ -7,6 +7,7 @@ fully removed from this project.
 """
 
 import logging
+import threading
 from typing import Any, Dict, List, Optional, Tuple, Type
 
 from django.db import models
@@ -165,18 +166,11 @@ class QueryComplexityAnalyzer:
         return depth
 
     def analyze_query_complexity(self, query: str) -> int:
-        """Analyze the complexity of a GraphQL query."""
-        # Simple complexity analysis - count fields and nested structures
-        complexity = 0
-
-        # Count field selections (simplified)
-        lines = query.split('\n')
-        for line in lines:
-            stripped = line.strip()
-            if stripped and not stripped.startswith('#') and '{' not in stripped and '}' not in stripped:
-                complexity += 1
-
-        return complexity
+        """Analyze the complexity of a GraphQL query using AST parsing."""
+        document = parse(query)
+        visitor = _ComplexityVisitor()
+        visit(document, visitor)
+        return visitor.complexity
 
     def validate_query_limits(
         self,
@@ -185,29 +179,56 @@ class QueryComplexityAnalyzer:
         schema: Optional[Any] = None,
         document: Optional[Any] = None,
         user: Optional[Any] = None,
+        variables: Optional[dict[str, Any]] = None,
         metrics: Optional[Any] = None,
     ) -> list[str]:
         """Validate query against performance limits."""
         errors: list[str] = []
         enable_depth = bool(self.settings.enable_query_depth_limiting)
         enable_complexity = bool(self.settings.enable_query_cost_analysis)
+        if not enable_depth and not enable_complexity:
+            return errors
 
         try:
             from ..security.graphql import (
                 GraphQLSecurityAnalyzer,
                 SecurityConfig,
             )
-            from .settings import SchemaSettings
+            from ..config_proxy import get_setting
             from .security import get_introspection_roles
 
             doc = document or parse(query)
-            schema_settings = SchemaSettings.from_schema(self.schema_name or "default")
+            max_field_count = int(
+                get_setting(
+                    "security_settings.max_field_count",
+                    1000,
+                    schema_name=self.schema_name,
+                )
+                or 1000
+            )
+            max_aliases = int(
+                get_setting(
+                    "security_settings.max_aliases",
+                    200,
+                    schema_name=self.schema_name,
+                )
+                or 200
+            )
+            max_operation_count = int(
+                get_setting(
+                    "security_settings.max_operation_count",
+                    10,
+                    schema_name=self.schema_name,
+                )
+                or 10
+            )
             analyzer = GraphQLSecurityAnalyzer(
                 SecurityConfig(
                     max_query_complexity=self.settings.max_query_complexity,
                     max_query_depth=self.settings.max_query_depth,
-                    max_field_count=1000000,
-                    max_operation_count=1000000,
+                    max_field_count=max_field_count,
+                    max_aliases=max_aliases,
+                    max_operation_count=max_operation_count,
                     # Introspection authorization is enforced by schema/security
                     # middleware. Complexity validation should not block it first.
                     enable_introspection=True,
@@ -216,40 +237,20 @@ class QueryComplexityAnalyzer:
                     enable_depth_limiting=enable_depth,
                 )
             )
-            if schema is not None and (enable_depth or enable_complexity):
-                result = analyzer.analyze_query(doc, schema, user=user)
-                if metrics is not None:
-                    try:
-                        metrics.query_depth = result.depth
-                        metrics.query_complexity = result.complexity
-                    except Exception:
-                        pass
-                errors.extend(result.blocked_reasons)
-                return errors
-        except Exception:
-            # Fall back to the simple string-based analysis
-            pass
-
-        depth, complexity = self.analyze_query(query)
-        if metrics is not None:
-            try:
-                metrics.query_depth = depth
-                metrics.query_complexity = complexity
-            except Exception:
-                pass
-        if enable_depth and depth > self.settings.max_query_depth:
-            errors.append(
-                f"Query depth {depth} exceeds maximum allowed depth {self.settings.max_query_depth}"
+            result = analyzer.analyze_query(
+                doc, schema, user=user, variables=variables
             )
-
-        if enable_complexity:
-            if complexity > self.settings.max_query_complexity:
-                errors.append(
-                    f"Query complexity {complexity} exceeds maximum allowed complexity "
-                    f"{self.settings.max_query_complexity}"
-                )
-
-        return errors
+            if metrics is not None:
+                try:
+                    metrics.query_depth = result.depth
+                    metrics.query_complexity = result.complexity
+                except Exception:
+                    pass
+            errors.extend(result.blocked_reasons)
+            return errors
+        except Exception as exc:
+            logger.warning("Query limit validation failed: %s", exc)
+            return ["Query complexity validation failed"]
 
 
 class _ComplexityVisitor(Visitor):
@@ -298,10 +299,27 @@ class _ComplexityVisitor(Visitor):
 # ---------------------------------------------------------------------------
 _optimizer_by_schema: dict[Optional[str], QueryOptimizer] = {}
 _analyzer_by_schema: dict[Optional[str], QueryComplexityAnalyzer] = {}
+_singleton_lock = threading.Lock()
+_default_query_optimizer: Optional[QueryOptimizer] = None
+_default_complexity_analyzer: Optional[QueryComplexityAnalyzer] = None
 
-# Default instances for the common case (no schema specified)
-query_optimizer = QueryOptimizer()
-complexity_analyzer = QueryComplexityAnalyzer()
+
+def _get_default_query_optimizer() -> QueryOptimizer:
+    global _default_query_optimizer
+    if _default_query_optimizer is None:
+        with _singleton_lock:
+            if _default_query_optimizer is None:
+                _default_query_optimizer = QueryOptimizer()
+    return _default_query_optimizer
+
+
+def _get_default_complexity_analyzer() -> QueryComplexityAnalyzer:
+    global _default_complexity_analyzer
+    if _default_complexity_analyzer is None:
+        with _singleton_lock:
+            if _default_complexity_analyzer is None:
+                _default_complexity_analyzer = QueryComplexityAnalyzer()
+    return _default_complexity_analyzer
 
 
 def get_query_optimizer(schema_name: Optional[str] = None) -> QueryOptimizer:
@@ -310,13 +328,14 @@ def get_query_optimizer(schema_name: Optional[str] = None) -> QueryOptimizer:
     Instances are created once per schema and reused across requests.
     """
     if not schema_name:
-        return query_optimizer
-    cached = _optimizer_by_schema.get(schema_name)
-    if cached is not None:
-        return cached
-    instance = QueryOptimizer(schema_name)
-    _optimizer_by_schema[schema_name] = instance
-    return instance
+        return _get_default_query_optimizer()
+    with _singleton_lock:
+        cached = _optimizer_by_schema.get(schema_name)
+        if cached is not None:
+            return cached
+        instance = QueryOptimizer(schema_name)
+        _optimizer_by_schema[schema_name] = instance
+        return instance
 
 
 ## get_query_cache removed
@@ -328,10 +347,19 @@ def get_complexity_analyzer(schema_name: Optional[str] = None) -> QueryComplexit
     Instances are created once per schema and reused across requests.
     """
     if not schema_name:
-        return complexity_analyzer
-    cached = _analyzer_by_schema.get(schema_name)
-    if cached is not None:
-        return cached
-    instance = QueryComplexityAnalyzer(schema_name)
-    _analyzer_by_schema[schema_name] = instance
-    return instance
+        return _get_default_complexity_analyzer()
+    with _singleton_lock:
+        cached = _analyzer_by_schema.get(schema_name)
+        if cached is not None:
+            return cached
+        instance = QueryComplexityAnalyzer(schema_name)
+        _analyzer_by_schema[schema_name] = instance
+        return instance
+
+
+def __getattr__(name: str) -> Any:
+    if name == "query_optimizer":
+        return _get_default_query_optimizer()
+    if name == "complexity_analyzer":
+        return _get_default_complexity_analyzer()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

@@ -7,6 +7,7 @@ from typing import Any
 
 from django.apps import apps
 from django.db import transaction
+from django.utils import timezone
 
 from ..constants import ImportIssueCode
 from ..models import (
@@ -15,11 +16,11 @@ from ..models import (
     ImportIssue,
     ImportIssueSeverity,
     ImportIssueStage,
-    ImportRowAction,
+    ImportRow,
 )
 from ..types import ImportTemplateDescriptor
 from .batch_service import recompute_batch_counters
-from .row_validator import sync_row_issue_state
+from .row_validator import find_targets, sync_row_issue_state
 
 
 def _lookup_payload(row) -> dict[str, Any]:
@@ -66,28 +67,18 @@ def validate_dataset(
                 )
             )
 
-    for row in rows:
-        payload = _lookup_payload(row)
-        lookup = {field: payload.get(field) for field in matching_key_fields}
-        has_complete_key = all(value not in ("", None) for value in lookup.values())
-        if not has_complete_key:
-            next_action = ImportRowAction.CREATE
-            target_record_id = None
-        else:
-            pk_name = model._meta.pk.name
-            existing_target = model.objects.filter(**lookup).values_list(pk_name, flat=True).first()
-            if existing_target is None:
-                # Upsert behavior: keep row creatable when matching key has no target.
-                next_action = ImportRowAction.CREATE
-                target_record_id = None
-            else:
-                next_action = ImportRowAction.UPDATE
-                target_record_id = str(existing_target)
-
-        if row.action != next_action or row.target_record_id != target_record_id:
-            row.action = next_action
-            row.target_record_id = target_record_id
-            row.save(update_fields=["action", "target_record_id", "updated_at"])
+    changed = []
+    targets = find_targets(
+        model, matching_key_fields, [_lookup_payload(row) for row in rows]
+    )
+    for row, (_matching_key, action, target_id) in zip(rows, targets):
+        if (row.action, row.target_record_id) != (action, target_id):
+            row.action, row.target_record_id = action, target_id
+            row.updated_at = timezone.now()
+            changed.append(row)
+    ImportRow.objects.bulk_update(
+        changed, ["action", "target_record_id", "updated_at"], batch_size=500
+    )
 
     if new_issues:
         ImportIssue.objects.bulk_create(new_issues)

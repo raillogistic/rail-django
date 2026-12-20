@@ -86,7 +86,8 @@ JWT_ACCESS_TOKEN_LIFETIME = 3600
 JWT_REFRESH_TOKEN_LIFETIME = 86400
 JWT_ROTATE_REFRESH_TOKENS = True
 JWT_REFRESH_REUSE_DETECTION = True
-JWT_REFRESH_TOKEN_CACHE = "default"
+JWT_REFRESH_TOKEN_CACHE = "default"  # defaults to RAIL_DJANGO_SHARED_CACHE
+JWT_REFRESH_GRACE_SECONDS = 30  # two tabs may refresh with the same token
 JWT_INCLUDE_PERMISSIONS = True
 
 JWT_AUTH_COOKIE = "jwt"
@@ -130,15 +131,35 @@ MFA policy and behavior are controlled by `MFA_*` settings, including:
 
 Backup codes are returned once during setup or regeneration, stored as
 password hashes, and consumed atomically. They cannot be retrieved later.
-SMS challenges are stored in Django's default cache, so production deployments
-must use a cache shared by every web worker. A missing SMS provider fails
+SMS challenges need a cache shared by every web worker (see below). A missing SMS provider fails
 closed; development token logging requires both `DEBUG = True` and
 `MFA_SMS_LOG_TOKENS = True`.
 
+During login, `ephemeralToken` lets a user without any authenticator enrol the
+first one. It is refused when an active device exists.
+
 ## Session revocation
 
-Use `revokeSession(sessionId: String!)` to revoke a refresh-token family, or
-`revokeAllSessions` to revoke the current session context.
+A session is one login: its access and refresh tokens share an id, the `sid` claim.
+
+- `logout` ends the current session.
+- `revokeSession(sessionId: String!)` ends one session.
+- `revokeAllSessions` ends every session of the user.
+
+Changing the password or deactivating the account ends every session too. The user
+is read from the database on each request, so this applies immediately.
+
+### Several web workers
+
+Revocations live in a cache that every worker must share. If `default` is a
+per-process cache (`LocMemCache`), name a shared one:
+
+```python
+RAIL_DJANGO_SHARED_CACHE = "shared"
+```
+
+It is used for revoked sessions, MFA challenges, permission changes and background
+job status. Rate limits use `default`.
 
 ## Current user query
 

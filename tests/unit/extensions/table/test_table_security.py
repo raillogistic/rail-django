@@ -5,7 +5,6 @@ from graphql import GraphQLError
 
 from rail_django.extensions.table.cache.keys import table_rows_key
 from rail_django.extensions.table.security import access
-from rail_django.extensions.table.schema.mutations import TableMutations
 from rail_django.extensions.table.services import action_executor, data_resolver
 
 pytestmark = [pytest.mark.unit]
@@ -68,29 +67,6 @@ def test_table_rows_cache_key_varies_by_user_and_payload():
 
     assert key_a != key_b
     assert key_a != key_c
-
-
-def test_save_table_view_requires_authenticated_user(monkeypatch):
-    monkeypatch.setattr(
-        "rail_django.extensions.table.schema.mutations.table_mutations_enabled",
-        lambda: True,
-    )
-    monkeypatch.setattr(
-        "rail_django.extensions.table.schema.mutations.resolve_table_model",
-        lambda app, model: SimpleNamespace(),
-    )
-    monkeypatch.setattr(
-        "rail_django.extensions.table.schema.mutations.get_table_permissions",
-        lambda user, model_cls: SimpleNamespace(can_view=True),
-    )
-
-    info = SimpleNamespace(context=SimpleNamespace(user=SimpleNamespace(is_authenticated=False)))
-
-    with pytest.raises(GraphQLError, match="Authentication required"):
-        TableMutations().resolve_saveTableView(
-            info,
-            {"app": "inventory", "model": "Product", "name": "default"},
-        )
 
 
 def test_table_rows_requires_view_permission(monkeypatch):

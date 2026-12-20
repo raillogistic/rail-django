@@ -133,19 +133,10 @@ class AuthenticationMixin:
                 return False
 
             from ...extensions.auth import JWTManager
-            payload = JWTManager.verify_token(token, expected_type="access")
-            if not payload:
+            session = JWTManager.authenticate(token)
+            if not session:
                 return False
-
-            user_id = payload.get("user_id") or payload.get("sub")
-            if not user_id:
-                return False
-
-            from django.contrib.auth import get_user_model
-            User = get_user_model()
-            user = User.objects.filter(id=user_id, is_active=True).first()
-            if not user:
-                return False
+            user, payload = session
 
             if request is not None:
                 request.user = user

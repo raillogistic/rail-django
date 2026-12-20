@@ -3,11 +3,16 @@ SchemaDetailAPIView implementation.
 """
 
 import logging
+from django.conf import settings
 from django.http import HttpRequest, JsonResponse
 from .base import BaseAPIView
 from rail_django.core.registry import schema_registry
 
 logger = logging.getLogger(__name__)
+
+
+def _detail_error(prefix: str, exc: Exception) -> str:
+    return f"{prefix}: {exc}" if getattr(settings, "DEBUG", False) else prefix
 
 
 class SchemaDetailAPIView(BaseAPIView):
@@ -18,6 +23,9 @@ class SchemaDetailAPIView(BaseAPIView):
 
     def get(self, request: HttpRequest, schema_name: str) -> JsonResponse:
         """Get detailed information about a specific schema."""
+        admin_check = self._require_admin(request)
+        if admin_check:
+            return admin_check
         try:
             schema_info = schema_registry.get_schema(schema_name)
             if not schema_info: return self.error_response(f"Schema '{schema_name}' not found", status=404)
@@ -27,7 +35,7 @@ class SchemaDetailAPIView(BaseAPIView):
             return self.json_response({'schema': schema_data})
         except Exception as e:
             logger.error(f"Error getting schema '{schema_name}': {e}")
-            return self.error_response(f"Failed to get schema: {str(e)}", status=500)
+            return self.error_response(_detail_error("Failed to get schema", e), status=500)
 
     def put(self, request: HttpRequest, schema_name: str) -> JsonResponse:
         """Update a schema configuration."""
@@ -42,7 +50,7 @@ class SchemaDetailAPIView(BaseAPIView):
             return self.json_response({'message': f"Schema '{schema_name}' updated successfully", 'schema': {'name': schema_info.name, 'description': schema_info.description, 'version': schema_info.version, 'enabled': schema_info.enabled}})
         except Exception as e:
             logger.error(f"Error updating schema '{schema_name}': {e}")
-            return self.error_response(f"Failed to update schema: {str(e)}", status=500)
+            return self.error_response(_detail_error("Failed to update schema", e), status=500)
 
     def delete(self, request: HttpRequest, schema_name: str) -> JsonResponse:
         """Delete a schema registration."""
@@ -53,4 +61,4 @@ class SchemaDetailAPIView(BaseAPIView):
             return self.json_response({'message': f"Schema '{schema_name}' deleted successfully"})
         except Exception as e:
             logger.error(f"Error deleting schema '{schema_name}': {e}")
-            return self.error_response(f"Failed to delete schema: {str(e)}", status=500)
+            return self.error_response(_detail_error("Failed to delete schema", e), status=500)

@@ -420,22 +420,18 @@ class SchemaBuilderCore:
         Returns:
             graphene.Schema: The current GraphQL schema
         """
-        self._refresh_settings_if_needed()
-        if model_list is not None:
-            valid_models = [
-                model for model in model_list if self._is_valid_model(model)
-            ]
-            original_discover = self._discover_models
-            self._discover_models = lambda: valid_models
-            try:
-                self.rebuild_schema()
-            finally:
-                self._discover_models = original_discover
-            return self._schema
+        with self._lock:
+            self._refresh_settings_if_needed()
+            if model_list is not None:
+                valid_models = [
+                    model for model in model_list if self._is_valid_model(model)
+                ]
+                self.rebuild_schema(model_list=valid_models)
+                return self._schema
 
-        if self._schema is None:
-            self.rebuild_schema()
-        return self._schema
+            if self._schema is None:
+                self.rebuild_schema()
+            return self._schema
 
     def get_schema_version(self) -> int:
         """
@@ -453,7 +449,15 @@ class SchemaBuilderCore:
         Returns:
             List: List of middleware instances
         """
-        return getattr(self, "_middleware", [])
+        cached = getattr(self, "_middleware", None)
+        if cached:
+            return list(cached)
+        try:
+            from ..middleware.stack import get_middleware_stack
+
+            return list(get_middleware_stack(self.schema_name))
+        except Exception:
+            return []
 
     def invalidate_configuration(self) -> None:
         """Reload configuration while preserving builder references and custom mutations."""
@@ -467,7 +471,7 @@ class SchemaBuilderCore:
                 key: value for key, value in values.items()
                 if key in SchemaSettings.__dataclass_fields__
             })
-            self._raw_settings = {"schema_settings": values}
+            self._raw_settings = dict(values)
             self._type_generator = self._query_generator = None
             self._mutation_generator = self._subscription_generator = None
             self._model_validation_cache.clear()

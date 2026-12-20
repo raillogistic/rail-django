@@ -4,6 +4,7 @@ Schema management and discovery views.
 
 import logging
 from datetime import datetime
+from django.conf import settings
 from django.http import HttpRequest, JsonResponse
 from .base import BaseAPIView
 from rail_django.core.registry import schema_registry
@@ -56,15 +57,20 @@ class SchemaDiscoveryAPIView(BaseAPIView):
             return self.json_response(DiscoverySerializer.serialize_discovery_result(count))
         except Exception as e:
             logger.exception(f"Error in schema discovery: {e}")
-            return self.error_response(f"Discovery failed: {str(e)}", status=500)
+            msg = f"Discovery failed: {e}" if getattr(settings, "DEBUG", False) else "Discovery failed"
+            return self.error_response(msg, status=500)
 
     def get(self, request: HttpRequest) -> JsonResponse:
+        admin_check = self._require_admin(request)
+        if admin_check:
+            return admin_check
         try:
             schemas = schema_registry.list_schemas()
             return self.json_response(DiscoverySerializer.serialize_discovery_status(len(schemas), sum(1 for s in schemas if s.auto_discover)))
         except Exception as e:
             logger.exception(f"Error getting discovery status: {e}")
-            return self.error_response(f"Failed to get discovery status: {str(e)}", status=500)
+            msg = f"Failed to get discovery status: {e}" if getattr(settings, "DEBUG", False) else "Failed to get discovery status"
+            return self.error_response(msg, status=500)
 
 
 class SchemaHealthAPIView(BaseAPIView):
@@ -98,7 +104,8 @@ class SchemaHealthAPIView(BaseAPIView):
             return self.json_response(health_data)
         except Exception as e:
             logger.error(f"Error in health check: {e}")
-            return self.json_response({'status': 'unhealthy', 'error': str(e), 'timestamp': datetime.now().isoformat()}, status=500)
+            err = str(e) if getattr(settings, "DEBUG", False) else "Health check failed"
+            return self.json_response({'status': 'unhealthy', 'error': err, 'timestamp': datetime.now().isoformat()}, status=500)
 
 
 class SchemaMetricsAPIView(BaseAPIView):
@@ -113,4 +120,5 @@ class SchemaMetricsAPIView(BaseAPIView):
             return self.json_response({'metrics': MetricsSerializer.serialize_metrics(schema_registry.list_schemas(), plugin_manager)})
         except Exception as e:
             logger.error(f"Error getting metrics: {e}")
-            return self.error_response(f"Failed to get metrics: {str(e)}", status=500)
+            msg = f"Failed to get metrics: {e}" if getattr(settings, "DEBUG", False) else "Failed to get metrics"
+            return self.error_response(msg, status=500)

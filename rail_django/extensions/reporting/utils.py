@@ -17,6 +17,7 @@ from typing import Any, Iterable, Optional, Sequence
 from uuid import UUID
 
 from django.db.models import ExpressionWrapper, F, FloatField, Q, Value
+from django.db.models.functions import Cast, NullIf
 from django.utils.encoding import force_str
 from django.utils.functional import Promise
 
@@ -27,6 +28,7 @@ from .types import (
     SAFE_EXPR_NODES,
     SAFE_QUERY_BUILTINS,
     SAFE_QUERY_EXPR_NODES,
+    safe_pow,
 )
 
 
@@ -108,7 +110,11 @@ def _safe_query_expression(formula: str, *, allowed_names: set[str]) -> Any:
             if isinstance(node.op, ast.Pow):
                 return left**right
             if isinstance(node.op, ast.Div):
-                return ExpressionWrapper(left / right, output_field=FloatField())
+                # Databases truncate 1 / 2 to 0 and may fail on a division by zero.
+                return ExpressionWrapper(
+                    Cast(left, FloatField()) / NullIf(right, Value(0)),
+                    output_field=FloatField(),
+                )
         raise ReportingError(
             f"Expression non supportee dans '{formula}': {node.__class__.__name__}"
         )
@@ -186,13 +192,15 @@ def _safe_formula_eval(formula: str, context: dict[str, Any]) -> Any:
             if isinstance(node.op, ast.Sub):
                 return left - right
             if isinstance(node.op, ast.Mult):
+                if isinstance(left, str) or isinstance(right, str):
+                    raise ReportingError(f"Multiplication de texte dans '{formula}'.")
                 return left * right
             if isinstance(node.op, ast.Div):
                 return left / right
             if isinstance(node.op, ast.Mod):
                 return left % right
             if isinstance(node.op, ast.Pow):
-                return left**right
+                return safe_pow(left, right)
 
         if isinstance(node, ast.Compare):
             left = evaluate(node.left)
@@ -241,7 +249,11 @@ def _safe_formula_eval(formula: str, context: dict[str, Any]) -> Any:
             f"Expression non supportee dans '{formula}': {node.__class__.__name__}"
         )
 
-    return evaluate(tree)
+    try:
+        return evaluate(tree)
+    except (ArithmeticError, TypeError, ValueError) as exc:
+        # One row without a divisor must not break the whole report.
+        raise ReportingError(f"Calcul impossible dans '{formula}': {exc}") from exc
 
 
 def _to_filter_list(

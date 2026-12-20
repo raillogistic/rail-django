@@ -211,14 +211,29 @@ def setup_default_rules(manager: "FieldPermissionManager") -> None:
         )
     )
 
-    # Email - visible for owner and admin
+    # Email - visible for owner and admin, masked for others
+    try:
+        from django.contrib.auth import get_user_model
+
+        user_model_name = get_user_model().__name__
+    except Exception:
+        user_model_name = "User"
     manager.register_field_rule(
         FieldPermissionRule(
             field_name="email",
-            model_name="User",
+            model_name=user_model_name,
             access_level=FieldAccessLevel.READ,
             visibility=FieldVisibility.VISIBLE,
             condition=is_owner_or_admin,
+        )
+    )
+    manager.register_field_rule(
+        FieldPermissionRule(
+            field_name="email",
+            model_name=user_model_name,
+            access_level=FieldAccessLevel.READ,
+            visibility=FieldVisibility.MASKED,
+            mask_value="***HIDDEN***",
         )
     )
 

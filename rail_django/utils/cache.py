@@ -9,9 +9,21 @@ import hashlib
 import functools
 from typing import Any, Callable, Optional, TypeVar, List
 
-from django.core.cache import cache
+from django.conf import settings
+from django.core.cache import cache, caches
 
 T = TypeVar("T")
+
+
+def shared_cache():
+    """
+    Cache for state every web worker must agree on: revoked sessions, MFA
+    challenges, permission versions, background job status.
+
+    Set ``RAIL_DJANGO_SHARED_CACHE`` to a shared alias when ``default`` is a
+    per-process cache such as LocMemCache.
+    """
+    return caches[getattr(settings, "RAIL_DJANGO_SHARED_CACHE", "default")]
 
 
 def make_cache_key(prefix: str, *components: str) -> str:

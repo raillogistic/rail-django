@@ -72,7 +72,8 @@ def _reporting_roles() -> dict[str, GraphQLMetaBase.Role]:
                 "rail_django.delete_reportingdataset",
                 "rail_django.view_reportingdataset",
             ],
-            parent_roles=[],
+            # A role receives the permissions of its parents.
+            parent_roles=["reporting_author"],
         ),
         "reporting_author": GraphQLMetaBase.Role(
             name="reporting_author",
@@ -85,7 +86,7 @@ def _reporting_roles() -> dict[str, GraphQLMetaBase.Role]:
                 "rail_django.change_reportingvisualization",
                 "rail_django.view_reportingvisualization",
             ],
-            parent_roles=["reporting_admin"],
+            parent_roles=["reporting_viewer"],
         ),
         "reporting_viewer": GraphQLMetaBase.Role(
             name="reporting_viewer",
@@ -95,7 +96,7 @@ def _reporting_roles() -> dict[str, GraphQLMetaBase.Role]:
                 "rail_django.view_reportingvisualization",
                 "rail_django.view_reportingreport",
             ],
-            parent_roles=["reporting_author"],
+            parent_roles=[],
         ),
     }
 
@@ -148,6 +149,17 @@ def _reporting_operations() -> dict[str, GraphQLMetaBase.OperationGuard]:
     }
 
 
+def _reporting_dataset_operations() -> dict[str, GraphQLMetaBase.OperationGuard]:
+    """
+    Keep raw dataset definitions to administrators.
+
+    Authors use the studio, which checks every field against what they may read.
+    """
+    operations = _reporting_operations()
+    operations["create"] = operations["update"] = operations["delete"]
+    return operations
+
+
 def _reporting_export_operations() -> dict[str, GraphQLMetaBase.OperationGuard]:
     """Allow viewers to create and run only their own export jobs."""
     operations = _reporting_operations()
@@ -168,6 +180,7 @@ def _reporting_export_operations() -> dict[str, GraphQLMetaBase.OperationGuard]:
 __all__ = [
     "_reporting_roles",
     "_reporting_operations",
+    "_reporting_dataset_operations",
     "_reporting_export_operations",
     "dataset_is_visible_to_user",
     "report_is_visible_to_user",

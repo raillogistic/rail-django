@@ -36,17 +36,15 @@ class TestAuthMiddleware:
         req = rf.post("/other/")
         assert middleware._is_graphql_request(req) is False
         
-        # Content-type based detection
+        # A JSON body alone does not make another endpoint a GraphQL one
         req = rf.post("/api/custom/", data=json.dumps({"query": "{ hello }"}), content_type="application/json")
-        assert middleware._is_graphql_request(req) is True
+        assert middleware._is_graphql_request(req) is False
 
-    @patch("rail_django.middleware.auth.authentication.get_user_model")
-    @patch("rail_django.extensions.auth.JWTManager.verify_token")
-    def test_process_request_with_valid_token(self, mock_verify, mock_get_user_model, middleware, rf):
+    @patch("rail_django.extensions.auth.JWTManager.authenticate")
+    def test_process_request_with_valid_token(self, mock_authenticate, middleware, rf):
         # Setup
         mock_user = MockUser()
-        mock_get_user_model().objects.get.return_value = mock_user
-        mock_verify.return_value = {"user_id": 1}
+        mock_authenticate.return_value = (mock_user, {"user_id": 1})
         
         req = rf.post("/graphql/", HTTP_AUTHORIZATION="Bearer valid_token")
         
@@ -58,11 +56,10 @@ class TestAuthMiddleware:
         assert req.auth_method == "jwt"
         assert hasattr(req, "auth_timestamp")
 
-    @patch("rail_django.middleware.auth.authentication.get_user_model")
-    @patch("rail_django.extensions.auth.JWTManager.verify_token")
-    def test_process_request_with_invalid_token(self, mock_verify, mock_get_user_model, middleware, rf):
+    @patch("rail_django.extensions.auth.JWTManager.authenticate")
+    def test_process_request_with_invalid_token(self, mock_authenticate, middleware, rf):
         # Setup
-        mock_verify.return_value = None
+        mock_authenticate.return_value = None
         
         req = rf.post("/graphql/", HTTP_AUTHORIZATION="Bearer invalid_token")
         

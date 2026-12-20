@@ -12,14 +12,55 @@ Attributes:
 from __future__ import annotations
 
 import logging
+import re
 from typing import Any, Optional
 
-from django.db import connection
+from django.conf import settings
+from django.db import connection, transaction
 
 from ...types import ReportingError
 from .base import DataSourceAdapter
 
 logger = logging.getLogger(__name__)
+
+_SQL_LINE_COMMENT_RE = re.compile(r"--[^\n]*")
+_SQL_BLOCK_COMMENT_RE = re.compile(r"/\*.*?\*/", re.DOTALL)
+_DEFAULT_SQL_MAX_ROWS = 10_000
+
+
+def _normalize_sql(sql: str) -> str:
+    return " ".join(str(sql or "").strip().rstrip(";").split())
+
+
+def _get_allowed_sql_queries() -> set[str]:
+    reporting_cfg = getattr(settings, "RAIL_DJANGO_REPORTING", None) or {}
+    configured = reporting_cfg.get("sql_queries")
+    if not configured:
+        return set()
+    values = configured.values() if isinstance(configured, dict) else configured
+    return {_normalize_sql(item) for item in values if str(item or "").strip()}
+
+
+def _validate_read_only_sql(sql: str) -> str:
+    cleaned = str(sql or "").strip()
+    if cleaned.endswith(";"):
+        cleaned = cleaned[:-1].strip()
+    if not cleaned:
+        raise ReportingError("La requete SQL est vide.")
+
+    stripped = _SQL_BLOCK_COMMENT_RE.sub(" ", cleaned)
+    stripped = _SQL_LINE_COMMENT_RE.sub(" ", stripped).strip()
+    unquoted = re.sub(r"'(?:''|[^'])*'", "''", stripped)
+    if ";" in unquoted:
+        raise ReportingError("Les requetes SQL multiples sont interdites.")
+
+    match = re.match(r"^\s*([A-Za-z_]+)\b", unquoted)
+    first_keyword = match.group(1).upper() if match else ""
+    if first_keyword not in {"SELECT", "WITH"}:
+        raise ReportingError(
+            "Seules les requetes SQL en lecture seule (SELECT/WITH) sont autorisees."
+        )
+    return cleaned
 
 
 class SqlDataSourceAdapter(DataSourceAdapter):
@@ -49,6 +90,14 @@ class SqlDataSourceAdapter(DataSourceAdapter):
         super().__init__(source_config)
         self.sql = source_config.get("sql", "")
         self.params = source_config.get("params") or {}
+        raw_max_rows = source_config.get(
+            "max_rows",
+            getattr(settings, "RAIL_DJANGO_REPORTING_SQL_MAX_ROWS", _DEFAULT_SQL_MAX_ROWS),
+        )
+        try:
+            self.max_rows = max(1, min(int(raw_max_rows), 50_000))
+        except (TypeError, ValueError):
+            self.max_rows = _DEFAULT_SQL_MAX_ROWS
         if not self.sql:
             raise ReportingError(
                 "Source SQL configuree sans requete. Renseignez 'metadata.sql'."
@@ -56,32 +105,47 @@ class SqlDataSourceAdapter(DataSourceAdapter):
 
     def get_base_queryset(self, context: Any = None) -> list[dict[str, Any]]:
         """
-        Exécute la requête SQL et retourne les résultats.
-        Exige une permission admin (is_superuser ou is_staff) via le context.
-
-        Returns:
-            Liste de dictionnaires (une entrée par ligne).
-
-        Raises:
-            ReportingError: En cas d'erreur d'exécution SQL ou permission refusee.
+        Execute la requete SQL et retourne les resultats.
+        Exige un superutilisateur et une requete enregistree en liste blanche.
         """
         if not context or not getattr(context, "user", None):
             raise ReportingError("Contexte manquant pour l'execution de la source SQL.")
         user = context.user
-        if not (getattr(user, "is_superuser", False) or getattr(user, "is_staff", False)):
-            raise ReportingError("Permission refusee : l'execution SQL brute exige un acces administrateur.")
+        if not getattr(user, "is_superuser", False):
+            raise ReportingError(
+                "Permission refusee : l'execution SQL brute exige un superutilisateur."
+            )
+
+        allowed_queries = _get_allowed_sql_queries()
+        if not allowed_queries or _normalize_sql(self.sql) not in allowed_queries:
+            raise ReportingError(
+                "Requete SQL non autorisee : configurez RAIL_DJANGO_REPORTING['sql_queries']."
+            )
+
+        validated_sql = _validate_read_only_sql(self.sql)
 
         try:
-            with connection.cursor() as cursor:
-                cursor.execute(self.sql, self.params)
-                columns = [col[0] for col in cursor.description or []]
-                rows = cursor.fetchall()
-                return [dict(zip(columns, row)) for row in rows]
+            with transaction.atomic():
+                with connection.cursor() as cursor:
+                    if connection.vendor == "postgresql":
+                        cursor.execute("SET TRANSACTION READ ONLY")
+                    cursor.execute(validated_sql, self.params)
+                    columns = [col[0] for col in cursor.description or []]
+                    rows = cursor.fetchmany(self.max_rows + 1)
+                    if len(rows) > self.max_rows:
+                        raise ReportingError(
+                            f"La requete SQL depasse la limite maximale de {self.max_rows} lignes."
+                        )
+                    return [dict(zip(columns, row)) for row in rows]
+        except ReportingError:
+            raise
         except Exception as exc:
-            logger.error("Erreur d'execution SQL reporting: %s", exc)
-            raise ReportingError(
-                f"Erreur d'execution de la requete SQL: {exc}"
-            ) from exc
+            logger.error("Erreur d'execution SQL reporting: %s", exc, exc_info=True)
+            if getattr(settings, "DEBUG", False):
+                raise ReportingError(
+                    f"Erreur d'execution de la requete SQL: {exc}"
+                ) from exc
+            raise ReportingError("Erreur d'execution de la requete SQL.") from exc
 
     def get_model_class(self) -> None:
         """

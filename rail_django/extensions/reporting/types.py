@@ -208,13 +208,24 @@ def _safe_pct_change(current: Any, previous: Any) -> Any:
         return None
 
 
+def safe_pow(base: Any, exponent: Any) -> Any:
+    """Power limited to about 4000 bits: ``9**9**9`` would freeze the server."""
+    if (
+        isinstance(base, int)
+        and isinstance(exponent, int)
+        and abs(base).bit_length() * abs(exponent) > 4096
+    ):
+        raise ReportingError("Puissance trop grande dans une formule.")
+    return base**exponent
+
+
 SAFE_BUILTINS: dict[str, Callable] = {
     # Mathematical functions
     "abs": abs,
     "round": round,
     "min": min,
     "max": max,
-    "pow": pow,
+    "pow": safe_pow,
     "ceil": math.ceil,
     "floor": math.floor,
     "sqrt": math.sqrt,

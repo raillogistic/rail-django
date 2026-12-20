@@ -26,10 +26,9 @@ def test_sentry_plugin_sets_tags_and_captures_exception():
             self.tags[key] = value
 
     scope = _Scope()
-    hub = types.SimpleNamespace(current=types.SimpleNamespace(scope=scope))
 
     dummy = types.SimpleNamespace(
-        Hub=hub,
+        set_tag=scope.set_tag,
         capture_exception=lambda exc: captured.append(exc),
     )
 
@@ -76,8 +75,12 @@ def test_opentelemetry_plugin_records_span():
             spans.append(span)
             return span
 
-    trace_module = types.SimpleNamespace(get_tracer=lambda name: _Tracer())
-    otel_module = types.SimpleNamespace(trace=trace_module)
+    trace_module = types.SimpleNamespace(
+        get_tracer=lambda name: _Tracer(), set_span_in_context=lambda span: span
+    )
+    # The plugin attaches each span as the current one, as real OpenTelemetry does.
+    context_module = types.SimpleNamespace(attach=lambda ctx: "token", detach=lambda token: None)
+    otel_module = types.SimpleNamespace(trace=trace_module, context=context_module)
 
     class _OpenTelemetryPlugin(OpenTelemetryIntegrationPlugin):
         def get_name(self):
@@ -86,6 +89,7 @@ def test_opentelemetry_plugin_records_span():
     with pytest.MonkeyPatch.context() as mp:
         mp.setitem(sys.modules, "opentelemetry", otel_module)
         mp.setitem(sys.modules, "opentelemetry.trace", trace_module)
+        mp.setitem(sys.modules, "opentelemetry.context", context_module)
         plugin = _OpenTelemetryPlugin({"enabled": True})
         context = {}
 

@@ -2,6 +2,7 @@
 GraphQL query types for tasks.
 """
 
+import uuid
 from typing import Optional
 import graphene
 from django.db.models import Q
@@ -68,7 +69,12 @@ class TaskQuery(graphene.ObjectType):
         if not settings.enabled:
             raise GraphQLError("Task orchestration is disabled.")
 
-        task = TaskExecution.objects.filter(pk=id).first()
+        try:
+            task_uuid = uuid.UUID(str(id))
+        except (ValueError, TypeError, AttributeError):
+            raise GraphQLError("Task not found.")
+
+        task = TaskExecution.objects.filter(pk=task_uuid).first()
         if (
             not task
             or _task_is_expired(task)

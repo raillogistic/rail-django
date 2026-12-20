@@ -16,16 +16,32 @@ from .utils import (
 
 class TaskStatusView(View):
     def get(self, request, task_id):
+        import uuid
+
+        from ...utils.request import resolve_request_user
+        from .utils import _get_context_user
+
         schema_name = getattr(request, "schema_name", None) or "default"
         settings_obj = get_task_settings(schema_name)
         if not settings_obj.enabled:
             raise Http404("Tasks are disabled")
 
-        task = TaskExecution.objects.filter(pk=task_id).first()
+        try:
+            task_uuid = uuid.UUID(str(task_id))
+        except (ValueError, TypeError, AttributeError):
+            raise Http404("Task not found")
+
+        user = _get_context_user(request)
+        if not user or not getattr(user, "is_authenticated", False):
+            resolved = resolve_request_user(request)
+            if resolved and getattr(resolved, "is_authenticated", False):
+                request.user = resolved
+
+        task = TaskExecution.objects.filter(pk=task_uuid).first()
         if not task or _task_is_expired(task) or not _task_matches_schema(task, schema_name):
             raise Http404("Task not found")
         if not _task_access_allowed(request, task, schema_name):
-            return JsonResponse({"error": "Task not permitted"}, status=403)
+            raise Http404("Task not found")
 
         payload = {
             "task_id": str(task.id),

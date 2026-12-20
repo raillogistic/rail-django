@@ -11,16 +11,22 @@ Attributes:
 
 from __future__ import annotations
 
+import logging
 from typing import Any, Optional
 
+from django.conf import settings
+from django.core.mail import send_mail
 from django.db import models
 from django.utils import timezone
 
 from rail_django.core.meta import GraphQLMeta as GraphQLMetaBase
 from rail_django.core.decorators import action_form, confirm_action
+from rail_django.utils.network import SSRFError, safe_http_request
 
 from ..types import ReportingError
-from ..security import _reporting_roles, _reporting_operations
+from ..security import _reporting_roles, _reporting_operations, dataset_is_visible_to_user
+
+logger = logging.getLogger(__name__)
 
 
 class ReportingSchedule(models.Model):
@@ -164,6 +170,22 @@ class ReportingSchedule(models.Model):
             roles=_reporting_roles(),
             operations=_reporting_operations(),
         )
+        resolvers = GraphQLMetaBase.Resolvers(
+            queries={
+                "list": "resolve_visible_queryset",
+                "retrieve": "resolve_visible_queryset",
+            }
+        )
+
+    @staticmethod
+    def resolve_visible_queryset(queryset, info, **kwargs):
+        user = getattr(getattr(info, "context", None), "user", None)
+        visible_ids = [
+            schedule.pk
+            for schedule in queryset.select_related("dataset")
+            if dataset_is_visible_to_user(schedule.dataset, user)
+        ]
+        return queryset.filter(pk__in=visible_ids)
 
     def __str__(self) -> str:
         return f"{self.title} ({self.action} - {self.cron_expression})"
@@ -221,7 +243,7 @@ class ReportingSchedule(models.Model):
         confirm_label="Executer",
         severity="primary",
     )
-    def run_now(self) -> dict:
+    def run_now(self, context: Any = None) -> dict:
         """
         Execute the schedule action immediately.
 
@@ -230,16 +252,20 @@ class ReportingSchedule(models.Model):
         """
         try:
             if self.action == self.ScheduleAction.MATERIALIZE:
-                result = self._run_materialize()
+                result = self._run_materialize(context=context)
             elif self.action == self.ScheduleAction.EXPORT:
-                result = self._run_export()
+                result = self._run_export(context=context)
             elif self.action == self.ScheduleAction.ALERT:
-                result = self._run_alert()
+                result = self._run_alert(context=context)
             else:
                 raise ReportingError(f"Action inconnue: {self.action}")
 
             self.last_run_at = timezone.now()
-            self.last_run_status = self.RunStatus.SUCCESS
+            self.last_run_status = (
+                self.RunStatus.SKIPPED
+                if result.get("skipped")
+                else self.RunStatus.SUCCESS
+            )
             self.last_run_message = result.get("message", "OK")
             self.run_count += 1
             self.save(update_fields=[
@@ -258,26 +284,36 @@ class ReportingSchedule(models.Model):
             ])
             return {"success": False, "message": str(exc)}
 
-    def _run_materialize(self) -> dict:
+    def _run_materialize(self, context: Any = None) -> dict:
         """Execute the materialize action on the dataset."""
-        self.dataset.materialize()
+        self.dataset.materialize(context=context)
         return {
             "success": True,
             "message": f"Dataset '{self.dataset.code}' materialise.",
             "action": "materialize",
         }
 
-    def _run_export(self) -> dict:
+    def _run_export(self, context: Any = None) -> dict:
         """Create and execute an export job for the dataset."""
         from .export_job import ReportingExportJob
+
+        requested_by = getattr(context, "user", None)
+        if requested_by is not None and not getattr(
+            requested_by, "is_authenticated", False
+        ):
+            requested_by = None
 
         job = ReportingExportJob.objects.create(
             title=f"Export planifie - {self.title}",
             dataset=self.dataset,
             format=self.export_format or "csv",
             filters=self.query_spec.get("filters", {}),
+            requested_by=requested_by,
         )
-        job.run_export()
+        job.run_export(
+            context=context,
+            system_initiated=(context is None or requested_by is None),
+        )
         return {
             "success": job.status == ReportingExportJob.ExportStatus.COMPLETED,
             "message": f"Export {job.format} cree (job #{job.pk}).",
@@ -285,9 +321,123 @@ class ReportingSchedule(models.Model):
             "export_job_id": job.pk,
         }
 
-    def _run_alert(self) -> dict:
-        """Evaluate the alert condition and return the result."""
-        engine = self.dataset.build_engine()
+    def _dispatch_alert_notifications(self) -> list[dict[str, Any]]:
+        """Dispatch email and SSRF-validated webhook notifications for triggered alerts."""
+        deliveries: list[dict[str, Any]] = []
+        subject = f"[Alerte BI] {self.title}"
+        body = f"Alerte declenchee pour le dataset '{self.dataset.code}' ({self.title})."
+
+        for target in self.notification_targets or []:
+            target_type = ""
+            destination = ""
+            if isinstance(target, str):
+                destination = target.strip()
+                if destination.startswith(("http://", "https://")):
+                    target_type = "webhook"
+                elif "@" in destination:
+                    target_type = "email"
+            elif isinstance(target, dict):
+                target_type = str(target.get("type") or "").strip().lower()
+                destination = str(
+                    target.get("url")
+                    or target.get("to")
+                    or target.get("email")
+                    or target.get("target")
+                    or ""
+                ).strip()
+                if not target_type:
+                    if destination.startswith(("http://", "https://")):
+                        target_type = "webhook"
+                    elif "@" in destination:
+                        target_type = "email"
+
+            if not destination or target_type not in {"email", "webhook"}:
+                deliveries.append(
+                    {"target": target, "status": "skipped", "error": "Cible invalide"}
+                )
+                continue
+
+            if target_type == "email":
+                try:
+                    send_mail(
+                        subject=subject,
+                        message=body,
+                        from_email=getattr(
+                            settings, "DEFAULT_FROM_EMAIL", "noreply@localhost"
+                        ),
+                        recipient_list=[destination],
+                        fail_silently=False,
+                    )
+                    deliveries.append(
+                        {"type": "email", "target": destination, "status": "sent"}
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed sending reporting alert email to %s: %s",
+                        destination,
+                        exc,
+                    )
+                    deliveries.append(
+                        {
+                            "type": "email",
+                            "target": destination,
+                            "status": "failed",
+                            "error": "Email delivery failed",
+                        }
+                    )
+            else:
+                try:
+                    response = safe_http_request(
+                        "POST",
+                        destination,
+                        json={
+                            "schedule_id": self.pk,
+                            "title": self.title,
+                            "dataset": self.dataset.code,
+                            "condition": self.alert_condition,
+                        },
+                        allow_http=bool(getattr(settings, "DEBUG", False)),
+                        max_redirects=0,
+                        timeout=10.0,
+                    )
+                    ok = getattr(response, "status_code", 500) < 400
+                    deliveries.append(
+                        {
+                            "type": "webhook",
+                            "target": destination,
+                            "status": "sent" if ok else "failed",
+                            "status_code": getattr(response, "status_code", None),
+                        }
+                    )
+                except SSRFError as exc:
+                    logger.warning(
+                        "Blocked reporting alert webhook %s: %s", destination, exc
+                    )
+                    deliveries.append(
+                        {
+                            "type": "webhook",
+                            "target": destination,
+                            "status": "blocked",
+                            "error": str(exc),
+                        }
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Failed reporting alert webhook %s: %s", destination, exc
+                    )
+                    deliveries.append(
+                        {
+                            "type": "webhook",
+                            "target": destination,
+                            "status": "failed",
+                            "error": "Webhook delivery failed",
+                        }
+                    )
+        return deliveries
+
+    def _run_alert(self, context: Any = None) -> dict:
+        """Evaluate the alert condition and dispatch notifications when triggered."""
+        engine = self.dataset.build_engine(context=context)
         result = engine.run_query(self.query_spec or {})
 
         triggered = self._evaluate_alert_condition(result)
@@ -296,10 +446,12 @@ class ReportingSchedule(models.Model):
             return {
                 "success": True,
                 "triggered": False,
+                "skipped": True,
                 "message": "Condition non remplie, alerte non declenchee.",
                 "action": "alert",
             }
 
+        deliveries = self._dispatch_alert_notifications()
         return {
             "success": True,
             "triggered": True,
@@ -307,6 +459,7 @@ class ReportingSchedule(models.Model):
             "action": "alert",
             "condition": self.alert_condition,
             "notification_targets": self.notification_targets,
+            "deliveries": deliveries,
         }
 
 

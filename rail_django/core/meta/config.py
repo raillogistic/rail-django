@@ -217,6 +217,9 @@ class RelationOperationConfig:
     """Configuration for a specific relation operation (e.g. connect, create)."""
     enabled: bool = True
     require_permission: Optional[str] = None
+    # Reverse relations, "connect" only: False refuses a child that has another parent.
+    # The user always needs the right to update that child.
+    allow_reparent: bool = True
 
 
 @dataclass

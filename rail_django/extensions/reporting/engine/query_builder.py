@@ -7,13 +7,26 @@ dimension expressions, filter compilation, and queryset manipulation.
 
 from __future__ import annotations
 
-from typing import Any, Optional, Sequence
+from typing import Any, Iterable, Optional, Sequence
 
 from django import get_version
 from django.contrib.postgres import aggregates as postgres_aggregates
+from django.core.exceptions import FieldDoesNotExist
 from django.db import connection, models
-from django.db.models import Count, F, Q
+from django.db.models import (
+    Count,
+    F,
+    FloatField,
+    Max,
+    Min,
+    OuterRef,
+    Q,
+    Subquery,
+    Sum,
+    Value,
+)
 from django.db.models.functions import (
+    Cast,
     ExtractDay,
     ExtractMonth,
     ExtractQuarter,
@@ -21,6 +34,7 @@ from django.db.models.functions import (
     ExtractWeekDay,
     ExtractYear,
     Lower,
+    NullIf,
     TruncDate,
     TruncDay,
     TruncHour,
@@ -41,6 +55,7 @@ from ..types import (
     POSTGRES_AGGREGATIONS,
 )
 from ..utils import _combine_q, _to_filter_list, _to_ordering
+from .base import DatasetFilters
 
 
 class QueryBuilderMixin:
@@ -197,11 +212,7 @@ class QueryBuilderMixin:
             options = metric.options or {}
             filter_q = None
             if metric.filter:
-                filter_q, _, _ = self._compile_filter_tree(
-                    metric.filter,
-                    quick_search="",
-                    allowed_fields=allowed_where_fields,
-                )
+                filter_q = self._compile_metric_filter(metric, allowed_where_fields)
 
             if agg_name == "count":
                 annotations[metric.name] = Count(expr_field, filter=filter_q)
@@ -222,6 +233,175 @@ class QueryBuilderMixin:
                 raise ReportingError(f"Agregation non supportee: {agg_name}")
             annotations[metric.name] = agg_factory(expr_field, filter_q=filter_q)
         return annotations
+
+    def _compile_metric_filter(
+        self, metric: MetricSpec, allowed_fields: Optional[set[str]]
+    ) -> Optional[Q]:
+        """A dropped metric filter would silently count every row: refuse instead."""
+        configured = any(metric is item for item in self.metrics)
+        raw = DatasetFilters(metric.filter) if configured else metric.filter
+        condition, _, warnings = self._compile_filter_tree(
+            raw, quick_search="", allowed_fields=allowed_fields
+        )
+        if warnings:
+            raise ReportingError(f"Mesure {metric.name}: {'; '.join(warnings)}")
+        return condition
+
+    def _to_many_roots(self, paths: Iterable[Any]) -> set[str]:
+        """Return the relations in ``paths`` that yield several rows per record."""
+        roots: set[str] = set()
+        for path in paths:
+            current, hops = self.model, []
+            for part in str(path or "").split("__"):
+                try:
+                    field = current._meta.get_field(part)
+                except FieldDoesNotExist:
+                    break
+                hops.append(part)
+                if field.many_to_many or field.one_to_many:
+                    roots.add("__".join(hops))
+                if not field.is_relation or field.related_model is None:
+                    break
+                current = field.related_model
+        return roots
+
+    def _where_parts(self, node: Any, trusted: bool = False) -> list[Any]:
+        """Split a filter tree into the conditions that must all be true."""
+        if isinstance(node, DatasetFilters):
+            return self._where_parts(node.raw, trusted=True)
+        if isinstance(node, dict) and "items" in node:
+            operator = str(node.get("op") or node.get("connector") or "and").lower()
+            if operator == "and" and not (node.get("negate") or node.get("not")):
+                return self._where_parts(node["items"] or [], trusted)
+        elif isinstance(node, list) and not any(
+            isinstance(item, dict) and str(item.get("connector")).lower() == "or"
+            for item in node
+        ):
+            return [part for item in node for part in self._where_parts(item, trusted)]
+        return [DatasetFilters(node) if trusted else node] if node else []
+
+    def _prepare_aggregation(
+        self,
+        queryset: models.QuerySet,
+        *,
+        where: Any,
+        quick_search: str,
+        dimensions: list[DimensionSpec],
+        metrics: list[MetricSpec],
+        allowed_fields: Optional[set[str]] = None,
+    ) -> tuple[models.QuerySet, dict[str, Any], list[FilterSpec], list[str]]:
+        """
+        Filter the rows and build the metrics so that relations never multiply them.
+
+        Joining orders and payments of one supplier repeats each payment once per
+        order. When metrics use different relations, each one is computed per record
+        in a subquery, then combined.
+        """
+        matched, applied, warnings = self._apply_where(
+            queryset, where=where, quick_search=quick_search, allowed_fields=allowed_fields
+        )
+        annotations = self._build_annotations(
+            metrics,
+            allowed_where_fields=allowed_fields
+            or {spec.field for spec in [*dimensions, *metrics] if spec.field},
+        )
+
+        # Grouping by a relation repeats the record on purpose: once per group.
+        grouped = self._to_many_roots(dim.field for dim in dimensions)
+        filter_fields = [spec.field for spec in applied]
+        if quick_search:
+            filter_fields += self._get_quick_fields()
+        filtered = self._to_many_roots(filter_fields) - grouped
+        metric_roots = [
+            self._to_many_roots(
+                [metric.field]
+                + [spec.field for spec in self._flatten_filter_tree(metric.filter)]
+            )
+            - grouped
+            for metric in metrics
+        ]
+        if all(roots == metric_roots[0] for roots in metric_roots) and (
+            not metric_roots or filtered <= metric_roots[0]
+        ):
+            return matched, annotations, applied, warnings
+
+        parts = []
+        for part in self._where_parts(where):
+            condition = self._compile_filter_tree(
+                part, quick_search="", allowed_fields=allowed_fields
+            )[0]
+            roots = self._to_many_roots(
+                spec.field for spec in self._flatten_filter_tree(part)
+            )
+            if condition is not None and roots:
+                parts.append((condition, roots))
+
+        def conditions_on(relations: set[str]) -> Q:
+            combined = Q()
+            for condition, roots in parts:
+                if roots <= relations:
+                    combined &= condition
+            return combined
+
+        for metric, roots in zip(metrics, metric_roots):
+            if not roots:
+                continue
+            per_record = self._metric_per_record(
+                metric, annotations[metric.name], conditions_on(roots)
+            )
+            if per_record is None:
+                warnings.append(
+                    f"Mesure {metric.name}: agregation '{metric.aggregation}' non "
+                    "separable, les totaux peuvent etre multiplies."
+                )
+            else:
+                annotations[metric.name] = per_record
+
+        if filtered:
+            matched = queryset.filter(
+                pk__in=matched.order_by().values("pk")
+            ).filter(conditions_on(grouped))
+        return matched, annotations, applied, warnings
+
+    def _metric_per_record(
+        self, metric: MetricSpec, aggregate: Any, condition: Q
+    ) -> Optional[Any]:
+        """Compute a metric for each record alone, then combine the records."""
+
+        def per_record(expression: Any) -> Subquery:
+            return Subquery(
+                self.model._base_manager.filter(pk=OuterRef("pk"))
+                .filter(condition)
+                .order_by()
+                .values("pk")
+                .annotate(_rail_value=expression)
+                .values("_rail_value")
+            )
+
+        name = (metric.aggregation or "sum").lower()
+        if name in {"count", "sum"}:
+            return Sum(per_record(aggregate))
+        if name in {"min", "max"}:
+            return (Min if name == "min" else Max)(per_record(aggregate))
+        if name == "avg":
+            options = {"filter": aggregate.filter}
+            return Cast(
+                Sum(per_record(Sum(metric.field, **options))), FloatField()
+            ) / NullIf(Sum(per_record(Count(metric.field, **options))), Value(0))
+        if name == "distinct_count" and self._belongs_to_one_record(metric.field):
+            return Sum(per_record(aggregate))
+        return None
+
+    def _belongs_to_one_record(self, path: str) -> bool:
+        """True for ``orders__id``: an order has one supplier, so counts can be added."""
+        current = self.model
+        *relations, last = str(path or "").split("__")
+        for part in relations:
+            field = current._meta.get_field(part)
+            if not field.one_to_many:
+                return False
+            current = field.related_model
+        return last in ("pk", current._meta.pk.name)
 
     def _get_quick_fields(self) -> list[str]:
         meta_quick = (self.dataset.metadata or {}).get("quick_fields") or []
@@ -275,6 +455,8 @@ class QueryBuilderMixin:
     def _flatten_filter_tree(self, raw: Any) -> list[FilterSpec]:
         if raw is None:
             return []
+        if isinstance(raw, DatasetFilters):
+            return self._flatten_filter_tree(raw.raw)
         if isinstance(raw, FilterSpec):
             return [raw]
         if isinstance(raw, list):
@@ -327,6 +509,23 @@ class QueryBuilderMixin:
     ) -> Optional[Q]:
         if node is None:
             return None
+        if isinstance(node, DatasetFilters):
+            problems: list[str] = []
+            raw = node.raw
+            condition = self._compile_filter_node(
+                raw,
+                warnings=problems,
+                allowed_fields={
+                    spec.field
+                    for spec in self._flatten_filter_tree(raw)
+                    if spec.field in self._allowed_where_fields()
+                    or self._validate_field_path(spec.field)
+                },
+                allowed_lookups=allowed_lookups,
+            )
+            if problems:
+                raise ReportingError(f"Filtre du dataset invalide: {'; '.join(problems)}")
+            return condition
         if isinstance(node, FilterSpec):
             return self._compile_filter_specs(
                 [node],

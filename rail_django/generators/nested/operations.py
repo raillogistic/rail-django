@@ -62,7 +62,7 @@ class RelationOperationProcessor:
         try:
             if hasattr(self.handler, "_assert_relation_operation_allowed"):
                 self.handler._assert_relation_operation_allowed(
-                    type(instance), field_name, operation
+                    type(instance), field_name, operation, info=info
                 )
         except Exception:
             # Let handler raise the appropriate error when operation is disallowed

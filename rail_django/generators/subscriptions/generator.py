@@ -6,12 +6,15 @@ import logging
 from typing import Any, Dict, Iterable, Optional, Type
 
 import graphene
+from django.core.exceptions import PermissionDenied
 from django.db import models
 from graphql import GraphQLError
 
 from ...core.meta import get_model_graphql_meta
 from ...core.settings import SchemaSettings, SubscriptionGeneratorSettings
 from ...extensions.subscriptions.registry import register_subscription
+from ...security.field_permissions.utils import check_where_readable
+from ..related_access import ensure_list_access, get_visible_instance
 from ..filters import ModelFilterGenerator, NestedFilterInputGenerator, NestedFilterApplicator
 from ..types import TypeGenerator
 
@@ -110,7 +113,6 @@ class SubscriptionGenerator:
         group_name = _build_group_name(self.schema_name, model._meta.label_lower, event)
         graphql_meta = get_model_graphql_meta(model)
         schema_name = self.schema_name
-        use_db_filters = event != "deleted"
 
         arguments = {}
         if filter_input is not None and self.settings.enable_filters:
@@ -122,19 +124,24 @@ class SubscriptionGenerator:
 
         def subscribe(root, info, filters: Optional[dict[str, Any]] = None, **kwargs):
             self._ensure_authentication(info)
-            ensure_model_permission(info)
-            graphql_meta.ensure_operation_access("list", info=info)
+            ensure_list_access(info, model, schema_name)
             graphql_meta.ensure_operation_access("subscribe", info=info)
+            if filters:
+                check_where_readable(_get_context_user(info), model, filters)
             return [group_name]
 
-        def ensure_model_permission(info):
-            from ...core.settings import QueryGeneratorSettings
+        def may_see_deleted(instance, info) -> bool:
+            """The row is gone, so a custom visibility rule can no longer be asked."""
+            from ...extensions.multitenancy import ensure_tenant_access
 
-            if QueryGeneratorSettings.from_schema(schema_name).require_model_permissions:
-                user = _get_context_user(info)
-                permission = f"{model._meta.app_label}.view_{model._meta.model_name}"
-                if not user or not user.has_perm(permission):
-                    raise GraphQLError("Permission denied")
+            ensure_list_access(info, model, schema_name)
+            ensure_tenant_access(instance, info, model, schema_name=schema_name)
+            graphql_meta.ensure_operation_access("retrieve", info=info, instance=instance)
+            has_rule = graphql_meta.has_custom_resolver("retrieve") or (
+                graphql_meta.has_custom_resolver("list")
+            )
+            user = _get_context_user(info)
+            return not has_rule or bool(getattr(user, "is_superuser", False))
 
         def publish(payload, info, filters: Optional[dict[str, Any]] = None, **kwargs):
             # Check if we are in publication phase
@@ -144,23 +151,20 @@ class SubscriptionGenerator:
 
             instance = _build_instance_from_payload(model, payload)
             if instance is None: return _skip()
+            is_deleted = event == "deleted" or bool(payload.get("deleted"))
             try:
                 self._ensure_authentication(info)
-                ensure_model_permission(info)
-                from ...extensions.multitenancy import ensure_tenant_access
-                ensure_tenant_access(instance, info, model, schema_name=schema_name)
-                from ...core.security import get_authz_manager
-                if not get_authz_manager(schema_name).check_object_permission(
-                    _get_context_user(info), instance, action="view"
-                ):
-                    return _skip()
-            except GraphQLError: return _skip()
-            try:
-                graphql_meta.ensure_operation_access("retrieve", info=info, instance=instance)
+                if filters:
+                    check_where_readable(_get_context_user(info), model, filters)
+                if is_deleted:
+                    visible = may_see_deleted(instance, info)
+                else:
+                    visible = get_visible_instance(info, model, instance.pk, schema_name)
+                if not visible: return _skip()
                 graphql_meta.ensure_operation_access("subscribe", info=info, instance=instance)
-            except GraphQLError: return _skip()
+            except (GraphQLError, PermissionDenied): return _skip()
 
-            if not _matches_filters(instance, model, filters, self.nested_filter_applicator, use_db=use_db_filters):
+            if not _matches_filters(instance, model, filters, self.nested_filter_applicator, use_db=not is_deleted):
                 return _skip()
 
             instance = _apply_field_masks(instance, info, model)
@@ -199,7 +203,12 @@ class SubscriptionGenerator:
         
         return subscription_class, arguments
 
-    def generate_model_subscriptions(self, model: type[models.Model]) -> dict[str, graphene.Field]:
+    def generate_model_subscriptions(
+        self,
+        model: type[models.Model],
+        *,
+        disambiguate_app: bool = False,
+    ) -> dict[str, graphene.Field]:
         if not self.settings.enable_subscriptions or not self._model_is_allowed(model): return {}
         graphql_meta = get_model_graphql_meta(model)
         meta_subs = getattr(graphql_meta, "subscriptions", None)
@@ -243,38 +252,31 @@ class SubscriptionGenerator:
         model_type = self.type_generator.generate_object_type(model)
         filter_input = self.nested_filter_generator.generate_where_input(model)
         subscriptions: dict[str, graphene.Field] = {}
+        base_name = (
+            f"{model._meta.app_label}_{model.__name__.lower()}"
+            if disambiguate_app
+            else model.__name__.lower()
+        )
         for event, enabled in event_config.items():
             if not enabled: continue
             subscription_class, arguments = self._build_subscription_class(model, model_type, event, filter_input)
-            field_name = f"{model.__name__.lower()}_{event}"
+            field_name = f"{base_name}_{event}"
             
-            # The field resolver logic:
-            # 1. If is_subscription=True context, call 'subscribe' to get groups.
-            # 2. If is_publication=True context, call 'publish' to get data.
-            def create_field_resolver(s_class):
-                def resolver(root, info, **kwargs):
-                    context = info.context
-                    if getattr(context, "is_subscription", False):
-                        groups = s_class.subscribe(root, info, **kwargs)
-                        context.subscription_groups.update(groups)
-                        return None
-                    if getattr(context, "is_publication", False):
-                        return s_class.publish(root, info, **kwargs)
-                    return None
-                return resolver
-
-            subscriptions[field_name] = graphene.Field(
-                subscription_class,
-                args=arguments,
-                resolver=create_field_resolver(subscription_class)
-            )
+            subscriptions[field_name] = subscription_class.as_field(arguments)
             register_subscription(self.schema_name, model._meta.label_lower, event, subscription_class)
         return subscriptions
 
     def generate_all_subscriptions(self, models_list: Iterable[type[models.Model]]) -> dict[str, graphene.Field]:
         subscriptions: dict[str, graphene.Field] = {}
         if not self.settings.enable_subscriptions: return subscriptions
-        for model in models_list:
-            if not self._model_is_allowed(model): continue
-            subscriptions.update(self.generate_model_subscriptions(model))
+        allowed_models = [model for model in models_list if self._model_is_allowed(model)]
+        name_counts: dict[str, int] = {}
+        for model in allowed_models:
+            key = model.__name__.lower()
+            name_counts[key] = name_counts.get(key, 0) + 1
+        for model in allowed_models:
+            disambiguate = name_counts.get(model.__name__.lower(), 0) > 1
+            subscriptions.update(
+                self.generate_model_subscriptions(model, disambiguate_app=disambiguate)
+            )
         return subscriptions

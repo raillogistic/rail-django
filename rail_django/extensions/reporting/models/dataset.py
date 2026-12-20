@@ -22,7 +22,7 @@ from ..types import FilterSpec
 from ..utils import _coerce_int, _to_filter_list, _to_ordering
 from ..security import (
     _reporting_roles,
-    _reporting_operations,
+    _reporting_dataset_operations,
     dataset_is_visible_to_user,
 )
 
@@ -159,7 +159,7 @@ class ReportingDataset(models.Model):
         )
         access = GraphQLMetaBase.AccessControl(
             roles=_reporting_roles(),
-            operations=_reporting_operations(),
+            operations=_reporting_dataset_operations(),
         )
         resolvers = GraphQLMetaBase.Resolvers(
             queries={
@@ -297,8 +297,8 @@ class ReportingDataset(models.Model):
         confirm_label="Materialiser",
         severity="primary",
     )
-    def materialize(self) -> bool:
-        engine = self.build_engine()
+    def materialize(self, context: Any = None) -> bool:
+        engine = self.build_engine(context=context)
         snapshot = engine.run(limit=self.preview_limit)
         meta = dict(self.metadata or {})
         meta["materialized_snapshot"] = snapshot

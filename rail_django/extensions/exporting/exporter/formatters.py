@@ -16,6 +16,7 @@ except ImportError:  # pragma: no cover - fallback for older Python
 from django.db import models
 from django.utils import formats, timezone
 
+from ....utils.sanitization import sanitize_spreadsheet_value
 from ..config import FORMULA_PREFIXES, normalize_accessor_value
 
 
@@ -95,13 +96,11 @@ class FieldFormatter:
         """
         if not self.sanitize_formulas or not value:
             return value
-        stripped = value.lstrip()
-        if stripped and stripped[0] in FORMULA_PREFIXES:
-            if self.formula_escape_strategy == "prefix":
-                return f"{self.formula_escape_prefix}{value}"
-            if self.formula_escape_strategy == "tab":
-                return f"\t{value}"
-        return value
+        return sanitize_spreadsheet_value(
+            value,
+            escape_prefix=self.formula_escape_prefix,
+            strategy=self.formula_escape_strategy,
+        )
 
     def apply_field_formatter(self, value: Any, accessor: str) -> Any:
         """Apply per-field formatting or masking.

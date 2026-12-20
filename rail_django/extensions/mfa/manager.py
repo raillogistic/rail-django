@@ -4,15 +4,17 @@ MFA Manager implementation.
 
 import logging
 import secrets
+import time
+import warnings
 from datetime import timedelta
-from typing import TYPE_CHECKING, Optional
+from typing import TYPE_CHECKING, Any, Optional
 
 from django.conf import settings
 from django.contrib.auth.hashers import check_password, make_password
-from django.core.cache import cache
 from django.db import transaction
 from django.utils import timezone as django_timezone
 
+from ...utils.cache import shared_cache
 from .models import MFADevice, MFABackupCode, TrustedDevice
 
 if TYPE_CHECKING:
@@ -28,16 +30,105 @@ class MFAManager:
 
     def __init__(self):
         """Initialise le gestionnaire MFA."""
-        self.totp_validity_window = getattr(settings, "MFA_TOTP_VALIDITY_WINDOW", 1)
-        self.backup_codes_count = getattr(settings, "MFA_BACKUP_CODES_COUNT", 10)
-        self.trusted_device_duration = getattr(
-            settings, "MFA_TRUSTED_DEVICE_DURATION", 30
-        )  # jours
-        self.sms_token_length = getattr(settings, "MFA_SMS_TOKEN_LENGTH", 6)
-        self.sms_token_validity = getattr(
-            settings, "MFA_SMS_TOKEN_VALIDITY", 300
-        )  # 5 minutes
-        self.sms_max_attempts = getattr(settings, "MFA_SMS_MAX_ATTEMPTS", 5)
+        self._setting_overrides: dict[str, Any] = {}
+
+    def _get_mfa_setting(self, key: str, default: Any) -> Any:
+        if key in self._setting_overrides:
+            return self._setting_overrides[key]
+        return getattr(settings, key, default)
+
+    @property
+    def totp_validity_window(self) -> int:
+        return int(self._get_mfa_setting("MFA_TOTP_VALIDITY_WINDOW", 1))
+
+    @totp_validity_window.setter
+    def totp_validity_window(self, value: int) -> None:
+        self._setting_overrides["MFA_TOTP_VALIDITY_WINDOW"] = int(value)
+
+    @property
+    def backup_codes_count(self) -> int:
+        return int(self._get_mfa_setting("MFA_BACKUP_CODES_COUNT", 10))
+
+    @backup_codes_count.setter
+    def backup_codes_count(self, value: int) -> None:
+        self._setting_overrides["MFA_BACKUP_CODES_COUNT"] = int(value)
+
+    @property
+    def trusted_device_duration(self) -> int:
+        return int(self._get_mfa_setting("MFA_TRUSTED_DEVICE_DURATION", 30))
+
+    @trusted_device_duration.setter
+    def trusted_device_duration(self, value: int) -> None:
+        self._setting_overrides["MFA_TRUSTED_DEVICE_DURATION"] = int(value)
+
+    @property
+    def sms_token_length(self) -> int:
+        return int(self._get_mfa_setting("MFA_SMS_TOKEN_LENGTH", 6))
+
+    @sms_token_length.setter
+    def sms_token_length(self, value: int) -> None:
+        self._setting_overrides["MFA_SMS_TOKEN_LENGTH"] = int(value)
+
+    @property
+    def sms_token_validity(self) -> int:
+        return int(self._get_mfa_setting("MFA_SMS_TOKEN_VALIDITY", 300))
+
+    @sms_token_validity.setter
+    def sms_token_validity(self, value: int) -> None:
+        self._setting_overrides["MFA_SMS_TOKEN_VALIDITY"] = int(value)
+
+    @property
+    def sms_max_attempts(self) -> int:
+        return int(self._get_mfa_setting("MFA_SMS_MAX_ATTEMPTS", 5))
+
+    @sms_max_attempts.setter
+    def sms_max_attempts(self, value: int) -> None:
+        self._setting_overrides["MFA_SMS_MAX_ATTEMPTS"] = int(value)
+
+    @property
+    def max_attempts(self) -> int:
+        return int(self._get_mfa_setting("MFA_MAX_ATTEMPTS", 5))
+
+    @property
+    def lockout_seconds(self) -> int:
+        return int(self._get_mfa_setting("MFA_LOCKOUT_SECONDS", 300))
+
+    @staticmethod
+    def _attempt_cache_key(user_id: int, device_id: Optional[int]) -> str:
+        return f"mfa:attempts:{user_id}:{device_id or 'all'}"
+
+    def _is_locked_out(self, user_id: int, device_id: Optional[int]) -> bool:
+        try:
+            state = shared_cache().get(self._attempt_cache_key(user_id, device_id))
+            if isinstance(state, dict):
+                return int(state.get("count", 0)) >= self.max_attempts
+        except Exception:
+            return False
+        return False
+
+    def _record_failure(self, user_id: int, device_id: Optional[int]) -> None:
+        try:
+            cache_obj = shared_cache()
+            key = self._attempt_cache_key(user_id, device_id)
+            now = time.time()
+            state = cache_obj.get(key)
+            if isinstance(state, dict) and state.get("expires_at", 0) > now:
+                count = int(state.get("count", 0)) + 1
+                expires_at = float(state["expires_at"])
+                ttl = max(1, int(expires_at - now))
+            else:
+                count = 1
+                ttl = max(1, self.lockout_seconds)
+                expires_at = now + ttl
+            cache_obj.set(key, {"count": count, "expires_at": expires_at}, timeout=ttl)
+        except Exception:
+            pass
+
+    def _clear_failures(self, user_id: int, device_id: Optional[int]) -> None:
+        try:
+            shared_cache().delete(self._attempt_cache_key(user_id, device_id))
+        except Exception:
+            pass
 
     def setup_totp_device(
         self, user: "AbstractUser", device_name: str
@@ -82,7 +173,10 @@ class MFAManager:
         Returns:
             True si l'activation a réussi
         """
-        if device.verify_token(token, valid_window=self.totp_validity_window):
+        # The same code finishes the login right after: do not mark it as used here.
+        if device.verify_token(
+            token, valid_window=self.totp_validity_window, enforce_replay=False
+        ):
             device.is_active = True
             device.last_used = django_timezone.now()
             device.save()
@@ -141,10 +235,11 @@ class MFAManager:
         if not self._send_sms(device.phone_number, token):
             return False
 
-        cache.set(
+        ttl = max(1, self.sms_token_validity)
+        shared_cache().set(
             self._sms_cache_key(device.user_id, device.id),
-            {"token": token, "attempts": 0},
-            timeout=self.sms_token_validity,
+            {"token": token, "attempts": 0, "expires_at": time.time() + ttl},
+            timeout=ttl,
         )
         return True
 
@@ -162,11 +257,15 @@ class MFAManager:
         Returns:
             True si le token est valide
         """
+        if not token or self._is_locked_out(user.id, device_id):
+            return False
+
         if (
             len(token) == 8
             and token.isdigit()
             and self._consume_backup_code(user, token, device_id)
         ):
+            self._clear_failures(user.id, device_id)
             return True
 
         devices = user.mfa_devices.filter(is_active=True)
@@ -176,28 +275,37 @@ class MFAManager:
         for device in devices:
             if device.device_type == "sms":
                 key = self._sms_cache_key(user.id, device.id)
-                stored = cache.get(key)
+                stored = shared_cache().get(key)
                 if not stored:
                     continue
                 if secrets.compare_digest(stored["token"], token):
-                    cache.delete(key)
+                    shared_cache().delete(key)
+                    self._clear_failures(user.id, device_id)
                     device.last_used = django_timezone.now()
-                    device.save()
+                    device.save(update_fields=["last_used"])
                     return True
-                stored["attempts"] += 1
-                if stored["attempts"] >= self.sms_max_attempts:
-                    cache.delete(key)
+                stored["attempts"] = int(stored.get("attempts", 0)) + 1
+                expires_at = stored.get("expires_at")
+                remaining_ttl = (
+                    int(expires_at - time.time())
+                    if isinstance(expires_at, (int, float))
+                    else self.sms_token_validity
+                )
+                if stored["attempts"] >= self.sms_max_attempts or remaining_ttl <= 0:
+                    shared_cache().delete(key)
                 else:
-                    cache.set(key, stored, timeout=self.sms_token_validity)
+                    shared_cache().set(key, stored, timeout=max(1, remaining_ttl))
                 continue
 
             if device.device_type == "totp" and device.verify_token(
-                token, valid_window=self.totp_validity_window
+                token, valid_window=self.totp_validity_window, enforce_replay=True
             ):
+                self._clear_failures(user.id, device_id)
                 device.last_used = django_timezone.now()
-                device.save()
+                device.save(update_fields=["last_used"])
                 return True
 
+        self._record_failure(user.id, device_id)
         return False
 
     def is_mfa_required(self, user: "AbstractUser") -> bool:
@@ -228,14 +336,13 @@ class MFAManager:
     def is_device_trusted(self, user: "AbstractUser", device_fingerprint: str) -> bool:
         """
         Vérifie si un appareil est de confiance.
-
-        Args:
-            user: Utilisateur
-            device_fingerprint: Empreinte de l'appareil
-
-        Returns:
-            True si l'appareil est de confiance
+        Deprecated: TrustedDevice flow is not integrated into GraphQL login.
         """
+        warnings.warn(
+            "MFAManager.is_device_trusted is deprecated and not enforced by login flows.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         try:
             trusted_device = TrustedDevice.objects.get(
                 user=user, device_fingerprint=device_fingerprint, is_active=True
@@ -260,17 +367,13 @@ class MFAManager:
     ) -> TrustedDevice:
         """
         Ajoute un appareil de confiance.
-
-        Args:
-            user: Utilisateur
-            device_fingerprint: Empreinte de l'appareil
-            device_name: Nom de l'appareil
-            ip_address: Adresse IP
-            user_agent: User agent
-
-        Returns:
-            Appareil de confiance créé
+        Deprecated: TrustedDevice flow is not integrated into GraphQL login.
         """
+        warnings.warn(
+            "MFAManager.add_trusted_device is deprecated and not enforced by login flows.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         expires_at = django_timezone.now() + timedelta(
             days=self.trusted_device_duration
         )
@@ -289,14 +392,13 @@ class MFAManager:
     def generate_device_fingerprint(self, ip_address: str, user_agent: str) -> str:
         """
         Génère une empreinte d'appareil.
-
-        Args:
-            ip_address: Adresse IP
-            user_agent: User agent
-
-        Returns:
-            Empreinte de l'appareil
+        Deprecated: TrustedDevice flow is not integrated into GraphQL login.
         """
+        warnings.warn(
+            "MFAManager.generate_device_fingerprint is deprecated and not enforced by login flows.",
+            DeprecationWarning,
+            stacklevel=2,
+        )
         import hashlib
 
         fingerprint_data = f"{ip_address}:{user_agent}"

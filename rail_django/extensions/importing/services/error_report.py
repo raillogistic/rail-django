@@ -8,12 +8,17 @@ from pathlib import Path
 
 from django.conf import settings
 
+from rail_django.utils.sanitization import sanitize_spreadsheet_value
+
 from ..models import ImportBatch
+
+
+REPORT_DIRECTORY = "import-reports"
 
 
 def _report_directory() -> Path:
     media_root = getattr(settings, "MEDIA_ROOT", "") or tempfile.gettempdir()
-    report_dir = Path(media_root) / "import-reports"
+    report_dir = Path(media_root) / REPORT_DIRECTORY
     report_dir.mkdir(parents=True, exist_ok=True)
     return report_dir
 
@@ -41,12 +46,12 @@ def generate_error_report(batch: ImportBatch) -> str:
             writer.writerow(
                 [
                     issue.row_number or "",
-                    issue.field_path or "",
-                    issue.code,
-                    issue.severity,
-                    issue.stage,
-                    issue.message,
-                    issue.suggested_fix or "",
+                    sanitize_spreadsheet_value(issue.field_path or ""),
+                    sanitize_spreadsheet_value(issue.code),
+                    sanitize_spreadsheet_value(issue.severity),
+                    sanitize_spreadsheet_value(issue.stage),
+                    sanitize_spreadsheet_value(issue.message),
+                    sanitize_spreadsheet_value(issue.suggested_fix or ""),
                 ]
             )
 

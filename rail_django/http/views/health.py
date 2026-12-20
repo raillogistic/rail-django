@@ -71,7 +71,10 @@ class HealthDashboardView(View):
             }
 
             context = {
-                "initial_data": json.dumps(initial_data, default=str),
+                # "<" escaped: a "</script>" in the data would end the script block.
+                "initial_data": json.dumps(initial_data, default=str).replace(
+                    "<", "\\u003c"
+                ),
                 "refresh_interval": getattr(settings, "HEALTH_REFRESH_INTERVAL", 30),
                 "auto_refresh_enabled": getattr(settings, "HEALTH_AUTO_REFRESH", True),
             }
@@ -140,32 +143,38 @@ class HealthAPIView(View):
             )
 
     def post(self, request):
-        """
-        Traite les requêtes GraphQL pour les données de santé.
+        """Process GraphQL health API queries using AST selection parsing."""
+        from graphql import GraphQLError, parse
+        from graphql.language.ast import FieldNode, OperationDefinitionNode
 
-        Args:
-            request: Requête HTTP avec query GraphQL
-
-        Returns:
-            JsonResponse: Réponse GraphQL avec données de santé
-        """
         try:
-            # Parser la requête GraphQL
             body = json.loads(request.body.decode("utf-8"))
-            query = body.get("query", "")
-            # Initialiser le vérificateur de santé
-            health_checker = HealthChecker()
-
-            # Traiter différents types de requêtes
-            response_data = {"data": {}}
-            needs_report = any(
-                key in query
-                for key in (
-                    "healthStatus",
-                    "schemaHealth",
-                    "databaseHealth",
-                    "cacheHealth",
+            query = str(body.get("query") or "")
+            if not query.strip():
+                return JsonResponse(
+                    {"errors": [{"message": "GraphQL query is required"}]}, status=400
                 )
+
+            try:
+                document = parse(query)
+            except GraphQLError:
+                return JsonResponse(
+                    {"errors": [{"message": "Invalid GraphQL query syntax"}]},
+                    status=400,
+                )
+
+            selected_fields: set[str] = set()
+            for definition in document.definitions:
+                if isinstance(definition, OperationDefinitionNode):
+                    for selection in getattr(definition.selection_set, "selections", ()):
+                        if isinstance(selection, FieldNode):
+                            selected_fields.add(selection.name.value)
+
+            health_checker = HealthChecker()
+            response_data = {"data": {}}
+            needs_report = bool(
+                selected_fields
+                & {"healthStatus", "schemaHealth", "databaseHealth", "cacheHealth"}
             )
             comprehensive_report = (
                 health_checker.get_comprehensive_health_report()
@@ -178,12 +187,12 @@ class HealthAPIView(View):
                 else {}
             )
 
-            if "healthStatus" in query:
+            if "healthStatus" in selected_fields:
                 response_data["data"]["healthStatus"] = health_checker.summarize_report(
                     comprehensive_report
                 )
 
-            if "systemMetrics" in query:
+            if "systemMetrics" in selected_fields:
                 if comprehensive_report is not None:
                     response_data["data"]["systemMetrics"] = comprehensive_report.get(
                         "system_metrics", {}
@@ -193,15 +202,15 @@ class HealthAPIView(View):
                         health_checker.get_system_metrics()
                     )
 
-            if "schemaHealth" in query:
+            if "schemaHealth" in selected_fields:
                 response_data["data"]["schemaHealth"] = components.get("schema", {})
 
-            if "databaseHealth" in query:
+            if "databaseHealth" in selected_fields:
                 response_data["data"]["databaseHealth"] = components.get(
                     "databases", []
                 )
 
-            if "cacheHealth" in query:
+            if "cacheHealth" in selected_fields:
                 response_data["data"]["cacheHealth"] = components.get("caches", [])
 
             return JsonResponse(response_data)
@@ -230,47 +239,20 @@ def health_liveness_endpoint(request):
 
 @require_http_methods(["GET"])
 def health_check_endpoint(request):
-    """
-    Endpoint simple de vérification de santé pour les load balancers.
-
-    Args:
-        request: Requête HTTP
-
-    Returns:
-        JsonResponse: Statut de santé simple
-    """
+    """Lightweight unauthenticated readiness probe for load balancers (`SELECT 1` only)."""
     try:
         health_checker = HealthChecker()
-        cache_ttl = getattr(settings, "HEALTH_CHECK_CACHE_TTL_SECONDS", None)
-        health_report = health_checker.summarize_report(
-            health_checker.get_comprehensive_health_report(
-                use_cache=True, ttl_seconds=cache_ttl
-            )
-        )
-
-        # Déterminer le code de statut HTTP basé sur la santé
-        status_code = 200
-        if health_report["overall_status"] == "unhealthy":
-            status_code = 503  # Service Unavailable
-        elif health_report["overall_status"] == "degraded":
-            status_code = 200  # OK mais avec avertissement
-
+        readiness = health_checker.check_readiness()
+        is_ok = readiness.status == "healthy"
         return JsonResponse(
             {
-                "status": health_report["overall_status"],
+                "status": readiness.status,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "healthy_components": health_report.get("healthy_components", 0),
-                "total_components": (
-                    health_report.get("healthy_components", 0)
-                    + health_report.get("degraded_components", 0)
-                    + health_report.get("unhealthy_components", 0)
-                ),
             },
-            status=status_code,
+            status=200 if is_ok else 503,
         )
-
     except Exception:
-        logger.exception("Health check failed")
+        logger.exception("Health readiness check failed")
         return JsonResponse(
             {
                 "status": "unhealthy",

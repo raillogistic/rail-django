@@ -8,13 +8,12 @@ import logging
 from datetime import timedelta
 from typing import Any
 
+from django.conf import settings
 from django.core.management.base import BaseCommand
 from django.utils import timezone
-from django.db.models import Count
 
 from rail_django.extensions.audit import audit_logger
 from rail_django.extensions.audit.models import get_audit_event_model
-from rail_django.security.events.types import EventType
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +54,8 @@ class Command(BaseCommand):
         cleanup_parser.add_argument(
             "--days",
             type=int,
-            required=True,
-            help="Delete logs older than N days",
+            default=None,
+            help="Delete logs older than N days (default: AUDIT_RETENTION_DAYS, or 90)",
         )
         cleanup_parser.add_argument(
             "--dry-run",
@@ -101,22 +100,26 @@ class Command(BaseCommand):
         self.stdout.write(self.style.SUCCESS(f"Exported to {output_file}"))
 
     def _export_json(self, events, output_file):
-        data = []
-        for event in events:
-            data.append({
-                "id": event.id,
-                "event_type": event.event_type,
-                "severity": event.severity,
-                "user_id": event.user_id,
-                "username": event.username,
-                "client_ip": event.client_ip,
-                "timestamp": event.timestamp.isoformat(),
-                "additional_data": event.additional_data,
-                "success": event.success,
-            })
-        
         with open(output_file, "w", encoding="utf-8") as f:
-            json.dump(data, f, indent=2, ensure_ascii=False)
+            f.write("[\n")
+            first = True
+            for event in events.iterator(chunk_size=500):
+                item = {
+                    "id": event.id,
+                    "event_type": event.event_type,
+                    "severity": event.severity,
+                    "user_id": event.user_id,
+                    "username": event.username,
+                    "client_ip": event.client_ip,
+                    "timestamp": event.timestamp.isoformat(),
+                    "additional_data": event.additional_data,
+                    "success": event.success,
+                }
+                if not first:
+                    f.write(",\n")
+                first = False
+                f.write(json.dumps(item, indent=2, ensure_ascii=False))
+            f.write("\n]\n")
 
     def _export_csv(self, events, output_file):
         if not events.exists():
@@ -133,7 +136,7 @@ class Command(BaseCommand):
             writer = csv.writer(f)
             writer.writerow(fields)
             
-            for event in events:
+            for event in events.iterator(chunk_size=500):
                 writer.writerow([
                     event.id,
                     event.event_type,
@@ -149,6 +152,8 @@ class Command(BaseCommand):
 
     def _handle_cleanup(self, options: dict[str, Any]):
         days = options["days"]
+        if days is None:
+            days = int(getattr(settings, "AUDIT_RETENTION_DAYS", 90))
         dry_run = options["dry_run"]
 
         cutoff = timezone.now() - timedelta(days=days)
@@ -169,9 +174,7 @@ class Command(BaseCommand):
 
     def _handle_summary(self, options: dict[str, Any]):
         hours = options["hours"]
-        report = None
-        if hasattr(audit_logger, "get_security_report"):
-            report = audit_logger.get_security_report(hours=hours)
+        report = audit_logger.get_security_report(hours=hours)
 
         if isinstance(report, dict):
             if report.get("error"):
@@ -205,43 +208,3 @@ class Command(BaseCommand):
                     self.stdout.write(f"  - {item['username']}: {item['count']}")
             return
 
-        since = timezone.now() - timedelta(hours=hours)
-        AuditModel = get_audit_event_model()
-        events = AuditModel.objects.filter(timestamp__gte=since)
-
-        total_events = events.count()
-        successful_logins = events.filter(event_type=EventType.AUTH_LOGIN_SUCCESS.value).count()
-        failed_logins = events.filter(event_type=EventType.AUTH_LOGIN_FAILURE.value).count()
-        suspicious = events.filter(event_type="suspicious_activity").count() # Keep old type for backward compat
-
-        self.stdout.write(self.style.SUCCESS(f"=== Security Summary (Last {hours} hours) ==="))
-        self.stdout.write(f"Total Events: {total_events}")
-        self.stdout.write(f"Successful Logins: {successful_logins}")
-
-        style = self.style.ERROR if failed_logins > 0 else self.style.SUCCESS
-        self.stdout.write(style(f"Failed Logins: {failed_logins}"))
-
-        if suspicious > 0:
-            self.stdout.write(self.style.ERROR(f"Suspicious Activities: {suspicious}"))
-
-        top_ips = list(
-            events.filter(event_type=EventType.AUTH_LOGIN_FAILURE.value)
-            .values("client_ip")
-            .annotate(count=Count("client_ip"))
-            .order_by("-count")[:10]
-        )
-        if top_ips:
-            self.stdout.write("\nTop Failed Login IPs:")
-            for item in top_ips:
-                self.stdout.write(f"  - {item['client_ip']}: {item['count']}")
-
-        top_users = list(
-            events.filter(event_type=EventType.AUTH_LOGIN_FAILURE.value, username__isnull=False)
-            .values("username")
-            .annotate(count=Count("username"))
-            .order_by("-count")[:10]
-        )
-        if top_users:
-            self.stdout.write("\nTop Targeted Users:")
-            for item in top_users:
-                self.stdout.write(f"  - {item['username']}: {item['count']}")

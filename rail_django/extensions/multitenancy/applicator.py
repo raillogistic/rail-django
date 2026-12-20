@@ -3,6 +3,7 @@ Tenant application logic for querysets and inputs.
 """
 
 from typing import Any, List, Optional, Type
+from django.core.exceptions import ImproperlyConfigured
 from django.db import models
 from graphql import GraphQLError
 
@@ -16,6 +17,14 @@ from .settings import (
     _coerce_str,
 )
 from .resolver import resolve_tenant_id, _normalize_tenant_input_value
+
+
+def _ensure_supported_isolation_mode(settings: MultitenancySettings) -> None:
+    if settings.enabled and settings.isolation_mode != "row":
+        raise ImproperlyConfigured(
+            f"Multitenancy isolation_mode='{settings.isolation_mode}' is not implemented; "
+            "only 'row' isolation is supported."
+        )
 
 
 def _resolve_field_path(model: type[models.Model], path: str) -> Optional[str]:
@@ -125,7 +134,8 @@ def apply_tenant_queryset(
     if tenant_field is None:
         return _strip_tenant_marker(queryset)
     settings = get_multitenancy_settings(schema_name)
-    if not settings.enabled or settings.isolation_mode != "row":
+    _ensure_supported_isolation_mode(settings)
+    if not settings.enabled:
         return _strip_tenant_marker(queryset)
 
     if _is_cross_tenant_allowed(info, settings):
@@ -178,7 +188,8 @@ def ensure_tenant_access(
     operation: str = "read",
 ) -> None:
     settings = get_multitenancy_settings(schema_name)
-    if not settings.enabled or settings.isolation_mode != "row":
+    _ensure_supported_isolation_mode(settings)
+    if not settings.enabled:
         return
 
     tenant_field = get_tenant_field_config(model, schema_name=schema_name)
@@ -204,6 +215,20 @@ def ensure_tenant_access(
         raise GraphQLError("Tenant access denied")
 
 
+def _extract_parent_relation_pk(value: Any) -> Any:
+    if value is None:
+        return None
+    if isinstance(value, models.Model):
+        return value.pk
+    if isinstance(value, dict):
+        if "connect" in value:
+            return _normalize_tenant_input_value(value.get("connect"))
+        if "set" in value:
+            return _normalize_tenant_input_value(value.get("set"))
+        return None
+    return value
+
+
 def apply_tenant_to_input(
     input_data: dict[str, Any],
     info: Any,
@@ -213,11 +238,12 @@ def apply_tenant_to_input(
     operation: str = "create",
 ) -> dict[str, Any]:
     settings = get_multitenancy_settings(schema_name)
-    if not settings.enabled or settings.isolation_mode != "row":
+    _ensure_supported_isolation_mode(settings)
+    if not settings.enabled:
         return input_data
 
     tenant_field = get_tenant_field_config(model, schema_name=schema_name)
-    if tenant_field is None or not tenant_field.is_direct:
+    if tenant_field is None:
         return input_data
 
     if _is_cross_tenant_allowed(info, settings):
@@ -230,16 +256,54 @@ def apply_tenant_to_input(
         return input_data
 
     normalized_input = dict(input_data)
-    incoming_value = normalized_input.get(tenant_field.path)
-    if incoming_value is not None:
-        incoming_value = _normalize_tenant_input_value(incoming_value)
-        if str(incoming_value) != str(tenant_id):
-            if settings.reject_mismatched_tenant_input:
-                raise GraphQLError("Tenant mismatch in input payload")
-    if operation == "update":
-        normalized_input.pop(tenant_field.path, None)
+
+    if not tenant_field.is_direct:
+        if "__" in tenant_field.path:
+            parent_name, remainder = tenant_field.path.split("__", 1)
+            parent_attname = f"{parent_name}_id"
+            parent_raw = (
+                normalized_input[parent_name]
+                if parent_name in normalized_input
+                else normalized_input.get(parent_attname)
+            )
+            parent_pk = _extract_parent_relation_pk(parent_raw)
+            if parent_pk not in (None, ""):
+                try:
+                    parent_field = model._meta.get_field(parent_name)
+                    parent_model = getattr(parent_field, "related_model", None)
+                except Exception:
+                    parent_model = None
+                if parent_model is not None:
+                    try:
+                        allowed = parent_model.objects.filter(
+                            pk=parent_pk, **{remainder: tenant_id}
+                        ).exists()
+                    except Exception:
+                        allowed = False
+                    if not allowed:
+                        raise GraphQLError("Tenant mismatch in input payload")
         return normalized_input
 
+    attname_key = f"{tenant_field.path}_id" if tenant_field.is_relation else None
+    keys_to_check = [tenant_field.path]
+    if attname_key:
+        keys_to_check.append(attname_key)
+
+    for key in keys_to_check:
+        incoming_value = normalized_input.get(key)
+        if incoming_value is not None:
+            normalized_val = _normalize_tenant_input_value(incoming_value)
+            if str(normalized_val) != str(tenant_id):
+                if settings.reject_mismatched_tenant_input:
+                    raise GraphQLError("Tenant mismatch in input payload")
+
+    if operation == "update":
+        for key in keys_to_check:
+            normalized_input.pop(key, None)
+        return normalized_input
+
+    if attname_key:
+        normalized_input.pop(attname_key, None)
     normalized_input[tenant_field.path] = tenant_id
     return normalized_input
 
@@ -248,7 +312,8 @@ def filter_result_for_tenant(
     result: Any, info: Any, *, schema_name: Optional[str] = None
 ) -> Any:
     settings = get_multitenancy_settings(schema_name)
-    if not settings.enabled or settings.isolation_mode != "row":
+    _ensure_supported_isolation_mode(settings)
+    if not settings.enabled:
         return result
 
     if isinstance(result, models.QuerySet) and hasattr(result, "model"):
@@ -263,19 +328,26 @@ def filter_result_for_tenant(
     if isinstance(result, (list, tuple)) and result:
         if not all(isinstance(item, models.Model) for item in result):
             return result
-        model = result[0].__class__
-        tenant_field = get_tenant_field_config(model, schema_name=schema_name)
-        if tenant_field is None:
-            return result
         if _is_cross_tenant_allowed(info, settings):
             return result
         tenant_id = resolve_tenant_id(getattr(info, "context", None), schema_name=schema_name)
-        if tenant_id is None:
-            if settings.require_tenant:
-                raise GraphQLError("Tenant context required")
-            return result
+        config_cache: dict[type[models.Model], Optional[TenantFieldConfig]] = {}
         filtered = []
         for item in result:
+            item_cls = item.__class__
+            if item_cls not in config_cache:
+                config_cache[item_cls] = get_tenant_field_config(
+                    item_cls, schema_name=schema_name
+                )
+            tenant_field = config_cache[item_cls]
+            if tenant_field is None:
+                filtered.append(item)
+                continue
+            if tenant_id is None:
+                if settings.require_tenant:
+                    raise GraphQLError("Tenant context required")
+                filtered.append(item)
+                continue
             value = _normalize_tenant_input_value(
                 _get_instance_tenant_value(item, tenant_field)
             )

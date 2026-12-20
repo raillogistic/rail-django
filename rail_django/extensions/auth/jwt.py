@@ -17,11 +17,20 @@ import jwt
 from django.conf import settings
 from django.contrib.auth import get_user_model
 from django.utils import timezone
+from django.utils.crypto import constant_time_compare
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AbstractUser
 
 logger = logging.getLogger(__name__)
+
+
+def _refresh_cache_alias() -> str:
+    return getattr(
+        settings,
+        "JWT_REFRESH_TOKEN_CACHE",
+        getattr(settings, "RAIL_DJANGO_SHARED_CACHE", "default"),
+    )
 
 
 class RefreshTokenStore:
@@ -51,9 +60,13 @@ class RefreshTokenStore:
         self.enable_reuse_detection = bool(
             getattr(settings, "JWT_REFRESH_REUSE_DETECTION", True)
         )
-        self.cache_alias = getattr(settings, "JWT_REFRESH_TOKEN_CACHE", "default")
+        self.grace_seconds = int(getattr(settings, "JWT_REFRESH_GRACE_SECONDS", 30))
+        self.cache_alias = _refresh_cache_alias()
         self._cache = self._resolve_cache()
         self._fallback_store: dict[str, dict[str, Any]] = {}
+        self._fallback_max_entries = int(
+            getattr(settings, "JWT_FALLBACK_STORE_MAX_ENTRIES", 10000)
+        )
         self._fallback_lock = threading.RLock()
 
     def _resolve_cache(self):
@@ -108,11 +121,29 @@ class RefreshTokenStore:
         if ttl and ttl > 0:
             expires_at = time.time() + ttl
         with self._fallback_lock:
+            now = time.time()
+            if len(self._fallback_store) >= self._fallback_max_entries:
+                expired_keys = [
+                    k
+                    for k, entry in self._fallback_store.items()
+                    if entry.get("expires_at") is not None and entry["expires_at"] <= now
+                ]
+                for k in expired_keys:
+                    self._fallback_store.pop(k, None)
+                while len(self._fallback_store) >= self._fallback_max_entries:
+                    oldest_key = next(iter(self._fallback_store))
+                    self._fallback_store.pop(oldest_key, None)
             self._fallback_store[key] = {"value": value, "expires_at": expires_at}
 
-    def _family_key(self, family_id: str) -> str:
-        """Generate the cache key for a token family."""
-        return f"jwt:refresh:family:{family_id}"
+    def _cache_add(self, key: str, value: Any, ttl: Optional[int]) -> bool:
+        """Set a value only when the key is free. Returns False when it was taken."""
+        if self._cache is not None:
+            return bool(self._cache.add(key, value, timeout=ttl))
+        with self._fallback_lock:
+            if self._cache_get(key) is not None:
+                return False
+            self._cache_set(key, value, ttl)
+            return True
 
     def _revoked_key(self, family_id: str) -> str:
         """Generate the cache key for a revoked family."""
@@ -143,42 +174,69 @@ class RefreshTokenStore:
         """
         self._cache_set(self._revoked_key(family_id), True, ttl)
 
-    def ensure_active(self, family_id: str, token_id: str, ttl: Optional[int]) -> bool:
-        """
-        Ensure a token is the currently active one in its family.
+    def revoke_user(self, user_id: Any, ttl: Optional[int]) -> None:
+        """Reject every token issued to the user until now."""
+        self._cache_set(f"jwt:user:revoked:{user_id}", time.time(), ttl)
 
-        This method checks if the provided token is the most recent one
-        in its family. If no token exists for the family, it registers
-        this one as active.
+    def user_revoked_at(self, user_id: Any) -> Optional[float]:
+        """Return when the user's sessions were last revoked, if ever."""
+        return self._cache_get(f"jwt:user:revoked:{user_id}")
 
-        Args:
-            family_id: The unique identifier for the token family.
-            token_id: The unique identifier for this specific token.
-            ttl: Time-to-live for the registration.
+    def register_family(
+        self, family_id: str, user_id: Any, ttl: Optional[int]
+    ) -> None:
+        """Persist session family ownership so session revocation can verify caller."""
+        if family_id and user_id is not None:
+            self._cache_set(f"jwt:family:owner:{family_id}", str(user_id), ttl)
 
-        Returns:
-            True if this token is active, False if another token is active
-            (indicating potential reuse).
-        """
-        current = self._cache_get(self._family_key(family_id))
-        if current is None:
-            self._cache_set(self._family_key(family_id), token_id, ttl)
+    def get_family_owner(self, family_id: str) -> Optional[str]:
+        """Return the user ID owning the session family, or None if unknown/expired."""
+        if not family_id:
+            return None
+        val = self._cache_get(f"jwt:family:owner:{family_id}")
+        return str(val) if val is not None else None
+
+    def consume_ephemeral_jti(self, jti: str, ttl: Optional[int] = 300) -> bool:
+        """Atomically consume a single-use ephemeral token identifier."""
+        if not jti:
+            return False
+        if self.is_ephemeral_jti_revoked(jti):
+            return False
+        return self._cache_add(f"jwt:ephemeral:used:{jti}", True, ttl)
+
+    def is_ephemeral_jti_consumed(self, jti: str) -> bool:
+        return bool(jti and self._cache_get(f"jwt:ephemeral:used:{jti}"))
+
+    def is_ephemeral_jti_revoked(self, jti: str) -> bool:
+        return bool(jti and self._cache_get(f"jwt:ephemeral:revoked:{jti}"))
+
+    def record_ephemeral_failure(
+        self, jti: str, max_attempts: int = 5, ttl: int = 300
+    ) -> bool:
+        """Increment ephemeral failure counter and revoke JTI when threshold reached."""
+        if not jti:
+            return False
+        fail_key = f"jwt:ephemeral:fails:{jti}"
+        current = int(self._cache_get(fail_key) or 0) + 1
+        self._cache_set(fail_key, current, ttl)
+        if current >= max_attempts:
+            self._cache_set(f"jwt:ephemeral:revoked:{jti}", True, ttl)
             return True
-        return current == token_id
+        return False
 
-    def rotate(self, family_id: str, token_id: str, ttl: Optional[int]) -> None:
+    def use(self, token_id: str, ttl: Optional[int]) -> bool:
         """
-        Rotate to a new token in the family.
+        Record the use of a refresh token. Returns False when it was stolen.
 
-        This registers a new token as the active one for the family,
-        invalidating any previous tokens.
-
-        Args:
-            family_id: The unique identifier for the token family.
-            token_id: The unique identifier for the new token.
-            ttl: Time-to-live for the registration.
+        The same token is accepted again for ``grace_seconds``: two browser tabs
+        often refresh at the same moment.
         """
-        self._cache_set(self._family_key(family_id), token_id, ttl)
+        key = f"jwt:refresh:used:{token_id}"
+        now = time.time()
+        if self._cache_add(key, now, ttl):
+            return True
+        first_use = self._cache_get(key)
+        return first_use is None or now - first_use <= self.grace_seconds
 
 
 @lru_cache(maxsize=8)
@@ -198,7 +256,7 @@ def get_refresh_token_store() -> RefreshTokenStore:
     return _get_refresh_token_store(
         bool(getattr(settings, "JWT_ROTATE_REFRESH_TOKENS", True)),
         bool(getattr(settings, "JWT_REFRESH_REUSE_DETECTION", True)),
-        getattr(settings, "JWT_REFRESH_TOKEN_CACHE", "default"),
+        _refresh_cache_alias(),
     )
 
 
@@ -245,7 +303,7 @@ class JWTManager:
         Returns:
             The expiration duration in seconds.
         """
-        lifetime = getattr(settings, "JWT_ACCESS_TOKEN_LIFETIME", 3600 * 72)
+        lifetime = getattr(settings, "JWT_ACCESS_TOKEN_LIFETIME", 3600)
         # Normalize types that might be timedelta
         if isinstance(lifetime, timedelta):
             lifetime_seconds = int(lifetime.total_seconds())
@@ -261,12 +319,75 @@ class JWTManager:
         Returns:
             The expiration duration in seconds.
         """
-        lifetime = getattr(settings, "JWT_REFRESH_TOKEN_LIFETIME", 86400)
+        lifetime = getattr(settings, "JWT_REFRESH_TOKEN_LIFETIME", 86400 * 7)
         if isinstance(lifetime, timedelta):
             lifetime_seconds = int(lifetime.total_seconds())
         else:
             lifetime_seconds = int(lifetime)
         return lifetime_seconds
+
+    @classmethod
+    def _revocation_ttl(cls) -> Optional[int]:
+        """Keep a revocation as long as the longest-lived token it must block."""
+        access_lifetime = cls.get_jwt_expiration()
+        if access_lifetime <= 0:
+            return None
+        return max(access_lifetime, cls.get_refresh_expiration())
+
+    @staticmethod
+    def _password_stamp(user: "AbstractUser") -> str:
+        """Short keyed hash of the password: tokens die when the password changes."""
+        get_hash = getattr(user, "get_session_auth_hash", None)
+        return get_hash()[:16] if callable(get_hash) else ""
+
+    @classmethod
+    def _is_revoked(cls, payload: dict[str, Any]) -> bool:
+        store = get_refresh_token_store()
+        family_id = payload.get("family") or payload.get("sid")
+        try:
+            if family_id and store.is_family_revoked(family_id):
+                return True
+            revoked_at = store.user_revoked_at(payload.get("user_id"))
+        except Exception as exc:
+            logger.error("Session revocation could not be checked: %s", exc)
+            return bool(getattr(settings, "JWT_FAIL_CLOSED_ON_CACHE_ERROR", True))
+        return revoked_at is not None and float(payload.get("iat") or 0) <= revoked_at
+
+    @classmethod
+    def _load_user(cls, payload: dict[str, Any]) -> Optional["AbstractUser"]:
+        """Return the token's user if still active with the same password."""
+        user_id = payload.get("user_id") or payload.get("sub")
+        if not user_id:
+            return None
+        user = get_user_model()._default_manager.filter(pk=user_id).first()
+        if user is None or not getattr(user, "is_active", True):
+            return None
+        # Tokens issued before this claim existed have no stamp; they expire by themselves.
+        stamp = payload.get("pwd")
+        if stamp is not None and not constant_time_compare(
+            stamp, cls._password_stamp(user)
+        ):
+            return None
+        return user
+
+    @classmethod
+    def authenticate(
+        cls, token: str
+    ) -> Optional[tuple["AbstractUser", dict[str, Any]]]:
+        """Return ``(user, payload)`` for a usable access token, else None."""
+        payload = cls.verify_token(token, expected_type="access")
+        user = cls._load_user(payload) if payload else None
+        return (user, payload) if user is not None else None
+
+    @classmethod
+    def revoke_session(cls, session_id: str) -> None:
+        """End one session: its access and refresh tokens stop working."""
+        get_refresh_token_store().revoke_family(session_id, cls._revocation_ttl())
+
+    @classmethod
+    def revoke_all(cls, user: "AbstractUser") -> None:
+        """End every session of the user, on every device."""
+        get_refresh_token_store().revoke_user(user.pk, cls._revocation_ttl())
 
     @classmethod
     def generate_ephemeral_token(cls, user: "AbstractUser", **extra_claims) -> str:
@@ -287,9 +408,11 @@ class JWTManager:
         payload = {
             "user_id": user.id,
             "username": user.username,
-            "iat": now,
+            "iat": now.timestamp(),
             "exp": expiration,
             "type": "ephemeral_mfa",
+            "jti": uuid.uuid4().hex,
+            "pwd": cls._password_stamp(user),
         }
 
         if extra_claims:
@@ -308,7 +431,39 @@ class JWTManager:
         Returns:
             The decoded payload if valid, None otherwise.
         """
-        return cls.verify_token(token, expected_type="ephemeral_mfa")
+        payload = cls.verify_token(token, expected_type="ephemeral_mfa")
+        if not payload:
+            return None
+        jti = payload.get("jti")
+        if not jti:
+            return None
+        store = get_refresh_token_store()
+        if store.is_ephemeral_jti_consumed(jti) or store.is_ephemeral_jti_revoked(jti):
+            return None
+        return payload
+
+    @classmethod
+    def consume_ephemeral_token(cls, payload: dict[str, Any]) -> bool:
+        """Atomically mark an ephemeral token as consumed."""
+        jti = (payload or {}).get("jti")
+        if not jti:
+            return False
+        exp = payload.get("exp")
+        ttl = 300
+        if isinstance(exp, (int, float)):
+            ttl = max(1, int(exp - time.time()))
+        return get_refresh_token_store().consume_ephemeral_jti(jti, ttl=ttl)
+
+    @classmethod
+    def record_ephemeral_failure(cls, payload: dict[str, Any]) -> bool:
+        """Record a failed MFA verification against an ephemeral token."""
+        jti = (payload or {}).get("jti")
+        if not jti:
+            return False
+        max_attempts = int(getattr(settings, "MFA_EPHEMERAL_MAX_ATTEMPTS", 5))
+        return get_refresh_token_store().record_ephemeral_failure(
+            jti, max_attempts=max_attempts, ttl=300
+        )
 
     @classmethod
     def generate_token(
@@ -323,7 +478,7 @@ class JWTManager:
 
         Args:
             user: The Django user instance.
-            refresh_family: Optional refresh token family identifier for rotation.
+            refresh_family: Session identifier to keep when refreshing.
             include_refresh: When False, return access token only.
 
         Returns:
@@ -350,13 +505,23 @@ class JWTManager:
         permission_snapshot = _get_effective_permissions(user)
         role_snapshot = _get_user_roles(user)
 
+        # Sub-second precision: a login right after "revoke all" must stay valid.
+        issued_at = now.timestamp()
+        password_stamp = cls._password_stamp(user)
+        session_id = refresh_family or (uuid.uuid4().hex if include_refresh else None)
         payload = {
             "user_id": user.id,
             "username": user.username,
-            "iat": now,
+            "iat": issued_at,
             "type": "access",
             "roles": role_snapshot,
+            "pwd": password_stamp,
         }
+        if session_id:
+            payload["sid"] = session_id
+            get_refresh_token_store().register_family(
+                session_id, user.id, refresh_lifetime
+            )
         if getattr(settings, "JWT_INCLUDE_PERMISSIONS", True):
             payload["permissions"] = permission_snapshot
         # Only include 'exp' if token should expire
@@ -367,22 +532,18 @@ class JWTManager:
 
         refresh_token = None
         if include_refresh:
-            refresh_family_id = refresh_family or uuid.uuid4().hex
-            refresh_token_id = uuid.uuid4().hex
             refresh_payload = {
                 "user_id": user.id,
                 "exp": refresh_expiration,
-                "iat": now,
+                "iat": issued_at,
                 "type": "refresh",
-                "family": refresh_family_id,
-                "jti": refresh_token_id,
+                "family": session_id,
+                "jti": uuid.uuid4().hex,
+                "pwd": password_stamp,
             }
             refresh_token = jwt.encode(
                 refresh_payload, cls.get_jwt_secret(), algorithm="HS256"
             )
-            store = get_refresh_token_store()
-            if store.enable_rotation or store.enable_reuse_detection:
-                store.rotate(refresh_family_id, refresh_token_id, refresh_lifetime)
 
         return {
             "token": token,
@@ -415,6 +576,9 @@ class JWTManager:
                     payload.get("type"),
                 )
                 return None
+            if cls._is_revoked(payload):
+                logger.warning("Token JWT refused: session revoked")
+                return None
             return payload
         except jwt.ExpiredSignatureError:
             logger.warning("Token JWT expire")
@@ -444,10 +608,7 @@ class JWTManager:
             if not family_id:
                 return False
 
-            store = get_refresh_token_store()
-            # Revoke for a long time (e.g. refresh lifetime)
-            refresh_ttl = cls.get_refresh_expiration()
-            store.revoke_family(family_id, refresh_ttl)
+            cls.revoke_session(family_id)
             return True
         except Exception as e:
             logger.error(f"Error revoking token: {e}")
@@ -477,32 +638,29 @@ class JWTManager:
         reuse_detection = bool(store.enable_reuse_detection and store.enable_rotation)
         family_id = payload.get("family")
         token_id = payload.get("jti")
-        refresh_ttl = cls.get_refresh_expiration()
+
+        user = cls._load_user(payload)
+        if user is None:
+            logger.warning(
+                "Refresh token refused: user %s missing, inactive or password changed",
+                payload.get("user_id"),
+            )
+            return None
 
         if reuse_detection:
             if not family_id or not token_id:
                 logger.warning("Refresh token missing family/jti")
                 return None
-            if store.is_family_revoked(family_id):
-                logger.warning("Refresh token family revoked")
-                return None
-            if not store.ensure_active(family_id, token_id, refresh_ttl):
-                store.revoke_family(family_id, refresh_ttl)
+            if not store.use(token_id, cls.get_refresh_expiration()):
+                cls.revoke_session(family_id)
                 logger.warning("Refresh token reuse detected")
                 return None
 
-        try:
-            User = get_user_model()
-            user = User.objects.get(id=payload["user_id"])
-            if rotation_enabled:
-                token_data = cls.generate_token(user, refresh_family=family_id)
-                return token_data
+        if rotation_enabled:
+            return cls.generate_token(user, refresh_family=family_id)
 
-            token_data = cls.generate_token(user, include_refresh=False)
-            token_data["refresh_token"] = refresh_token
-            return token_data
-        except User.DoesNotExist:
-            logger.warning(
-                f"Utilisateur introuvable pour le refresh token: {payload.get('user_id')}"
-            )
-            return None
+        token_data = cls.generate_token(
+            user, refresh_family=family_id, include_refresh=False
+        )
+        token_data["refresh_token"] = refresh_token
+        return token_data

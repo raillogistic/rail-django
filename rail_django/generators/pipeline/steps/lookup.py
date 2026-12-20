@@ -65,23 +65,46 @@ class InstanceLookupStep(OperationFilteredStep):
                 operation=ctx.operation,
             )
 
-        # Try to get instance by primary key
-        lock_row(ctx.model, ctx.instance_id)
+        # Try to get instance by primary key (acquire row lock only on tenant-scoped queryset)
+        from django.db import connections, transaction
+
+        lookup_qs = queryset
         try:
-            ctx.instance = queryset.get(pk=ctx.instance_id)
+            db_alias = queryset.db
+            if (
+                transaction.get_connection(db_alias).in_atomic_block
+                and connections[db_alias].features.has_select_for_update
+            ):
+                lookup_qs = queryset.select_for_update()
+        except Exception:
+            lookup_qs = queryset
+
+        try:
+            ctx.instance = lookup_qs.get(pk=ctx.instance_id)
             return ctx
         except (ValueError, ctx.model.DoesNotExist):
             pass
+        except Exception:
+            try:
+                ctx.instance = queryset.get(pk=ctx.instance_id)
+                return ctx
+            except (ValueError, ctx.model.DoesNotExist):
+                pass
 
         # Try decoding as GraphQL global ID
         _, decoded_id = decode_global_id(ctx.instance_id)
         if decoded_id != ctx.instance_id:
-            lock_row(ctx.model, decoded_id)
             try:
-                ctx.instance = queryset.get(pk=decoded_id)
+                ctx.instance = lookup_qs.get(pk=decoded_id)
                 return ctx
             except (ValueError, ctx.model.DoesNotExist):
                 pass
+            except Exception:
+                try:
+                    ctx.instance = queryset.get(pk=decoded_id)
+                    return ctx
+                except (ValueError, ctx.model.DoesNotExist):
+                    pass
 
         # Instance not found
         ctx.add_error(f"{ctx.model_name} with id {ctx.instance_id} does not exist")

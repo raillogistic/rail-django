@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
+from typing import Any
 
 from django.apps import apps
 from django.conf import settings
@@ -12,6 +13,7 @@ from django.urls import NoReverseMatch, reverse
 
 from ...excel.exporter import excel_template_registry
 from ..constants import DEFAULT_MAX_FILE_SIZE_BYTES, DEFAULT_MAX_ROWS
+from .access_control import can_import_field
 from ..types import ImportColumnRule, ImportTemplateDescriptor
 
 
@@ -47,6 +49,9 @@ def _is_supported_import_field(field: models.Field) -> bool:
     if not getattr(field, "editable", True):
         return False
     if field.get_internal_type() == "JSONField":
+        return False
+    # A spreadsheet holds a path, not a file: it could point at someone else's file.
+    if isinstance(field, models.FileField):
         return False
     return True
 
@@ -108,11 +113,15 @@ def _fallback_matching_keys(model: type[models.Model]) -> list[str]:
     return [model._meta.pk.name]
 
 
-def _column_rules_for_model(model: type[models.Model]) -> tuple[list[ImportColumnRule], list[ImportColumnRule]]:
+def _column_rules_for_model(
+    model: type[models.Model], user: Any = None
+) -> tuple[list[ImportColumnRule], list[ImportColumnRule]]:
     required: list[ImportColumnRule] = []
     optional: list[ImportColumnRule] = []
     for field in model._meta.fields:
         if not _is_supported_import_field(field):
+            continue
+        if user is not None and not can_import_field(user, model, field):
             continue
         is_required = (
             not getattr(field, "null", False)
@@ -130,10 +139,13 @@ def _column_rules_for_model(model: type[models.Model]) -> tuple[list[ImportColum
     return required, optional
 
 
-def resolve_template_descriptor(app_label: str, model_name: str) -> ImportTemplateDescriptor:
+def resolve_template_descriptor(
+    app_label: str, model_name: str, user: Any = None
+) -> ImportTemplateDescriptor:
+    """Describe the import columns, limited to those ``user`` may write when given."""
     model = apps.get_model(app_label, model_name)
     template_path, definition = _resolve_template_definition(app_label, model_name)
-    required_columns, optional_columns = _column_rules_for_model(model)
+    required_columns, optional_columns = _column_rules_for_model(model, user)
 
     import_config = {}
     if definition is not None:

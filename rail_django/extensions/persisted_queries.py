@@ -6,7 +6,10 @@ This module is opt-in and only active when enabled in persisted_query_settings.
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import json
+import logging
+import os
 import threading
 import time
 from dataclasses import dataclass
@@ -16,6 +19,8 @@ from typing import Any, Dict, Optional, Set, Tuple
 from django.core.cache import caches
 
 from ..config_proxy import get_setting
+
+logger = logging.getLogger(__name__)
 
 
 PERSISTED_QUERY_NOT_FOUND = "PERSISTED_QUERY_NOT_FOUND"
@@ -50,11 +55,12 @@ class PersistedQueryResolution:
 class PersistedQueryStore:
     """Cache-backed store for persisted queries."""
 
-    def __init__(self, cache_alias: str, default_ttl: int):
+    def __init__(self, cache_alias: str, default_ttl: int, max_entries: int = 5000):
         self.cache_alias = cache_alias
         self.default_ttl = default_ttl
+        self.max_entries = max(1, int(max_entries))
         self._cache = self._resolve_cache()
-        self._fallback_store: dict[str, dict[str, Any]] = {}
+        self._fallback_store: OrderedDict[str, dict[str, Any]] = OrderedDict()
         self._lock = threading.RLock()
 
     def _resolve_cache(self):
@@ -74,6 +80,7 @@ class PersistedQueryStore:
             if expires_at is not None and expires_at <= time.time():
                 self._fallback_store.pop(key, None)
                 return None
+            self._fallback_store.move_to_end(key)
             return entry.get("value")
 
     def set(self, key: str, value: str, ttl: Optional[int] = None) -> None:
@@ -81,14 +88,30 @@ class PersistedQueryStore:
         if self._cache is not None:
             self._cache.set(key, value, timeout=resolved_ttl)
             return
+        now = time.time()
         expires_at = None
         if resolved_ttl and resolved_ttl > 0:
-            expires_at = time.time() + resolved_ttl
+            expires_at = now + resolved_ttl
         with self._lock:
+            if key in self._fallback_store:
+                self._fallback_store.pop(key, None)
+            elif len(self._fallback_store) >= self.max_entries:
+                expired_keys = [
+                    k
+                    for k, item in self._fallback_store.items()
+                    if item.get("expires_at") is not None and item["expires_at"] <= now
+                ]
+                for expired_key in expired_keys:
+                    self._fallback_store.pop(expired_key, None)
+                while len(self._fallback_store) >= self.max_entries:
+                    self._fallback_store.popitem(last=False)
             self._fallback_store[key] = {"value": value, "expires_at": expires_at}
 
 
-_STORE_BY_ALIAS: dict[str, PersistedQueryStore] = {}
+_STORE_BY_ALIAS: dict[tuple[str, int], PersistedQueryStore] = {}
+_STORE_LOCK = threading.Lock()
+_ALLOWLIST_FILE_CACHE: OrderedDict[str, tuple[int, int, dict[str, str], set[str]]] = OrderedDict()
+_ALLOWLIST_CACHE_LOCK = threading.Lock()
 
 
 def resolve_persisted_query(
@@ -108,6 +131,18 @@ def resolve_persisted_query(
     persisted = extensions.get("persistedQuery") or {}
     sha = str(persisted.get("sha256Hash") or "").strip()
     if not sha:
+        query = payload.get("query")
+        if (
+            query
+            and settings.enforce_allowlist
+            and _hash_query(query, settings.hash_algorithm)
+            not in settings.allowlist_hashes
+        ):
+            return PersistedQueryResolution(
+                query=None,
+                error_code=PERSISTED_QUERY_NOT_ALLOWED,
+                error_message="Query not allowlisted",
+            )
         return PersistedQueryResolution(
             query=payload.get("query"),
             error_code=None,
@@ -132,11 +167,7 @@ def resolve_persisted_query(
                 error_message="Persisted query hash mismatch",
             )
 
-        if (
-            settings.enforce_allowlist
-            and settings.allowlist_hashes
-            and sha not in settings.allowlist_hashes
-        ):
+        if settings.enforce_allowlist and sha not in settings.allowlist_hashes:
             return PersistedQueryResolution(
                 query=None,
                 error_code=PERSISTED_QUERY_NOT_ALLOWED,
@@ -147,19 +178,21 @@ def resolve_persisted_query(
         if allowlisted_query:
             return PersistedQueryResolution(query=allowlisted_query)
 
-        if settings.allow_unregistered or not settings.allowlist_hashes:
-            _get_store(settings).set(sha, query)
+        if not settings.allow_unregistered:
+            return PersistedQueryResolution(
+                query=None,
+                error_code=PERSISTED_QUERY_NOT_ALLOWED,
+                error_message="Unregistered persisted queries are not allowed",
+            )
+
+        _get_store(settings).set(sha, query)
         return PersistedQueryResolution(query=query)
 
     allowlisted_query = settings.allowlist.get(sha)
     if allowlisted_query:
         return PersistedQueryResolution(query=allowlisted_query)
 
-    if (
-        settings.enforce_allowlist
-        and settings.allowlist_hashes
-        and sha not in settings.allowlist_hashes
-    ):
+    if settings.enforce_allowlist and sha not in settings.allowlist_hashes:
         return PersistedQueryResolution(
             query=None,
             error_code=PERSISTED_QUERY_NOT_ALLOWED,
@@ -185,11 +218,13 @@ def _hash_query(query: str, algorithm: str) -> str:
 
 
 def _get_store(settings: PersistedQuerySettings) -> PersistedQueryStore:
-    store = _STORE_BY_ALIAS.get(settings.cache_alias)
-    if store is None:
-        store = PersistedQueryStore(settings.cache_alias, settings.ttl)
-        _STORE_BY_ALIAS[settings.cache_alias] = store
-    return store
+    store_key = (settings.cache_alias, int(settings.ttl))
+    with _STORE_LOCK:
+        store = _STORE_BY_ALIAS.get(store_key)
+        if store is None:
+            store = PersistedQueryStore(settings.cache_alias, settings.ttl)
+            _STORE_BY_ALIAS[store_key] = store
+        return store
 
 
 def _load_settings(schema_name: Optional[str]) -> PersistedQuerySettings:
@@ -272,11 +307,49 @@ def _load_allowlist(
     merge_from(allowlist_raw)
 
     if allowlist_path:
+        path_str = str(allowlist_path)
         try:
-            with open(str(allowlist_path), "r", encoding="utf-8") as handle:
-                data = json.load(handle)
-            merge_from(data)
-        except Exception:
-            pass
+            stat = os.stat(path_str)
+            with _ALLOWLIST_CACHE_LOCK:
+                cached = _ALLOWLIST_FILE_CACHE.get(path_str)
+                if cached and cached[0] == stat.st_mtime_ns and cached[1] == stat.st_size:
+                    _ALLOWLIST_FILE_CACHE.move_to_end(path_str)
+                    file_allowlist, file_hashes = cached[2], cached[3]
+                else:
+                    file_allowlist = None
+                    file_hashes = None
+            if file_allowlist is None:
+                with open(path_str, "r", encoding="utf-8") as handle:
+                    data = json.load(handle)
+                parsed_allowlist: dict[str, str] = {}
+                parsed_hashes: set[str] = set()
+                if isinstance(data, dict):
+                    for key, query in data.items():
+                        key_str = str(key).strip()
+                        if not key_str:
+                            continue
+                        parsed_hashes.add(key_str)
+                        if isinstance(query, str) and query.strip():
+                            parsed_allowlist[key_str] = query
+                elif isinstance(data, (list, tuple, set)):
+                    for item in data:
+                        key_str = str(item).strip()
+                        if key_str:
+                            parsed_hashes.add(key_str)
+                with _ALLOWLIST_CACHE_LOCK:
+                    _ALLOWLIST_FILE_CACHE[path_str] = (
+                        stat.st_mtime_ns,
+                        stat.st_size,
+                        parsed_allowlist,
+                        parsed_hashes,
+                    )
+                    _ALLOWLIST_FILE_CACHE.move_to_end(path_str)
+                    while len(_ALLOWLIST_FILE_CACHE) > 64:
+                        _ALLOWLIST_FILE_CACHE.popitem(last=False)
+                file_allowlist, file_hashes = parsed_allowlist, parsed_hashes
+            allowlist.update(file_allowlist)
+            allowlist_hashes.update(file_hashes)
+        except Exception as exc:
+            logger.error("Query allowlist %s could not be read: %s", allowlist_path, exc)
 
     return allowlist, allowlist_hashes

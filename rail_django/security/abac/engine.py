@@ -128,7 +128,7 @@ class ABACEngine:
         try:
             result = self._apply_operator(condition.operator, actual, expected, condition)
         except Exception:
-            result = False
+            return False
         return (not result) if condition.negate else bool(result)
 
     def _apply_operator(

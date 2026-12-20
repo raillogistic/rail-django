@@ -2,11 +2,38 @@
 MFA GraphQL mutations.
 """
 
+import logging
+import secrets
+
 import graphene
-from django.contrib.auth import authenticate, get_user_model
+from django.conf import settings
+from django.contrib.auth import get_user_model
 from .manager import mfa_manager
-from .models import MFADevice, MFABackupCode
+from .models import MFADevice
 from ..auth.jwt import JWTManager
+
+logger = logging.getLogger(__name__)
+
+
+def _resolve_setup_user(info, ephemeral_token):
+    """
+    Return the user who may enrol an authenticator, else None.
+
+    The login's ephemeral token proves the password only, so it may enrol a first
+    device but never add one next to an existing device: that would skip MFA.
+    """
+    user = info.context.user
+    if user.is_authenticated or not ephemeral_token:
+        return user if user.is_authenticated else None
+    payload = JWTManager.verify_ephemeral_token(ephemeral_token)
+    if not payload:
+        return None
+    user = get_user_model()._default_manager.filter(
+        pk=payload["user_id"], is_active=True
+    ).first()
+    if user is None or user.mfa_devices.filter(is_active=True).exists():
+        return None
+    return user
 
 
 class SetupMFAMutation(graphene.Mutation):
@@ -24,19 +51,8 @@ class SetupMFAMutation(graphene.Mutation):
     errors = graphene.List(graphene.String)
 
     def mutate(self, info, method, ephemeral_token=None):
-        user = info.context.user
-        
-        # Try to resolve user from ephemeral token if not authenticated
-        if not user.is_authenticated and ephemeral_token:
-            payload = JWTManager.verify_ephemeral_token(ephemeral_token)
-            if payload:
-                try:
-                    User = get_user_model()
-                    user = User.objects.get(id=payload["user_id"])
-                except User.DoesNotExist:
-                    pass
-
-        if not user.is_authenticated:
+        user = _resolve_setup_user(info, ephemeral_token)
+        if user is None:
             return SetupMFAMutation(ok=False, errors=["Authentification requise"])
 
         if method != "totp":
@@ -56,13 +72,16 @@ class SetupMFAMutation(graphene.Mutation):
 
             return SetupMFAMutation(
                 ok=True,
-                secret=device.secret_key,
+                secret=device.get_plain_secret(),
                 qr_code_url=qr_code_url,
                 backup_codes=codes,
                 errors=[]
             )
-        except Exception as e:
-            return SetupMFAMutation(ok=False, errors=[str(e)])
+        except Exception:
+            logger.exception("MFA setup failed for user %s", getattr(user, "pk", None))
+            return SetupMFAMutation(
+                ok=False, errors=["Erreur interne lors de l'initialisation MFA"]
+            )
 
 
 class VerifyMFASetupMutation(graphene.Mutation):
@@ -78,39 +97,36 @@ class VerifyMFASetupMutation(graphene.Mutation):
     errors = graphene.List(graphene.String)
 
     def mutate(self, info, code, secret, ephemeral_token=None):
-        user = info.context.user
-
-        # Try to resolve user from ephemeral token if not authenticated
-        if not user.is_authenticated and ephemeral_token:
-            payload = JWTManager.verify_ephemeral_token(ephemeral_token)
-            if payload:
-                try:
-                    User = get_user_model()
-                    user = User.objects.get(id=payload["user_id"])
-                except User.DoesNotExist:
-                    pass
-
-        if not user.is_authenticated:
+        user = _resolve_setup_user(info, ephemeral_token)
+        if user is None:
             return VerifyMFASetupMutation(ok=False, errors=["Authentification requise"])
 
         try:
-            device = MFADevice.objects.get(user=user, secret_key=secret, is_active=False)
-
-            # Note: verify_and_activate_totp_device generates backup codes.
-            # Since we generated them in setup, we might have duplicates or more codes.
-            # Ideally we should modify the manager, but for now we accept the side effect
-            # or we could check if codes exist.
-            # However, `verify_and_activate_totp_device` is the standard way to activate.
+            pending_devices = MFADevice.objects.filter(
+                user=user, is_active=False, device_type="totp"
+            )
+            device = None
+            for candidate in pending_devices:
+                plain = candidate.get_plain_secret()
+                if plain and secrets.compare_digest(plain, secret):
+                    device = candidate
+                    break
+            if device is None:
+                return VerifyMFASetupMutation(
+                    ok=False, errors=["Session de configuration invalide"]
+                )
 
             if mfa_manager.verify_and_activate_totp_device(device, code):
                 return VerifyMFASetupMutation(ok=True, errors=[])
-            else:
-                return VerifyMFASetupMutation(ok=False, errors=["Code invalide"])
+            return VerifyMFASetupMutation(ok=False, errors=["Code invalide"])
 
-        except MFADevice.DoesNotExist:
-            return VerifyMFASetupMutation(ok=False, errors=["Session de configuration invalide"])
-        except Exception as e:
-            return VerifyMFASetupMutation(ok=False, errors=[str(e)])
+        except Exception:
+            logger.exception(
+                "MFA setup verification failed for user %s", getattr(user, "pk", None)
+            )
+            return VerifyMFASetupMutation(
+                ok=False, errors=["Erreur interne lors de la validation MFA"]
+            )
 
 
 class DisableMFAMutation(graphene.Mutation):
@@ -131,11 +147,26 @@ class DisableMFAMutation(graphene.Mutation):
         if not user.check_password(password):
             return DisableMFAMutation(ok=False, errors=["Mot de passe incorrect"])
 
+        mfa_required_for_all = getattr(settings, "MFA_REQUIRED_FOR_ALL_USERS", False)
+        mfa_required_for_staff = getattr(settings, "MFA_REQUIRED_FOR_STAFF", False)
+        if mfa_required_for_all or (
+            mfa_required_for_staff and (user.is_staff or user.is_superuser)
+        ):
+            return DisableMFAMutation(
+                ok=False,
+                errors=["La politique de securite exige l'activation du MFA"],
+            )
+
         try:
             user.mfa_devices.all().delete()
             return DisableMFAMutation(ok=True, errors=[])
-        except Exception as e:
-            return DisableMFAMutation(ok=False, errors=[str(e)])
+        except Exception:
+            logger.exception(
+                "Failed to disable MFA for user %s", getattr(user, "pk", None)
+            )
+            return DisableMFAMutation(
+                ok=False, errors=["Erreur interne lors de la desactivation MFA"]
+            )
 
 
 class MFAMutations(graphene.ObjectType):

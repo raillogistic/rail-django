@@ -45,6 +45,8 @@ def generate_input_type(
     # Create input fields
     input_fields = {}
 
+    pk_field_name = getattr(getattr(model._meta, "pk", None), "name", "id")
+
     for field_name, field_info in fields.items():
         if exclude_fields and field_name in exclude_fields:
             continue
@@ -52,18 +54,35 @@ def generate_input_type(
         if not self._should_include_field(model, field_name, for_input=True):
             continue
 
-        if field_name == "id":
-            # Keep ID only for update mutations; input ID is optional because the top-level id arg is required.
-            if mutation_type != "update":
-                continue
+        django_field = None
+        try:
+            django_field = model._meta.get_field(field_name)
+        except Exception:
+            django_field = None
+        is_pk = (
+            field_name == pk_field_name
+            or bool(getattr(django_field, "primary_key", False))
+        )
 
-            field_type = (
-                self._get_input_field_type(field_info.field_type) or graphene.ID
-            )
-            input_fields[field_name] = graphene.InputField(
-                field_type, description=field_info.help_text
-            )
-            continue
+        if is_pk:
+            # Auto-generated or defaulted PKs are omitted on create; optional on update.
+            if mutation_type != "update":
+                has_default = (
+                    django_field is None
+                    or isinstance(django_field, models.AutoField)
+                    or getattr(django_field, "default", models.NOT_PROVIDED)
+                    is not models.NOT_PROVIDED
+                )
+                if has_default or field_name == "id":
+                    continue
+            else:
+                field_type = (
+                    self._get_input_field_type(field_info.field_type) or graphene.ID
+                )
+                input_fields[field_name] = graphene.InputField(
+                    field_type, description=field_info.help_text
+                )
+                continue
 
         # Get field type, fallback to handle_custom_fields if not in mapping
         field_type = self._get_input_field_type(field_info.field_type)

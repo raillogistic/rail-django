@@ -109,16 +109,42 @@ class ModelSchemaExtractor(
         object_id: Optional[str] = None,
         include_sections: Optional[set[str]] = None,
         include_section_subfields: Optional[dict[str, set[str]]] = None,
+        info: Any = None,
+        tenant_id: Optional[str] = None,
     ) -> dict[str, Any]:
         """Extract schema for a model, optionally limited to requested sections."""
+        from types import SimpleNamespace
+        from ...generators.related_access import get_visible_instance
+
         include = set(include_sections or [])
         section_subfields = include_section_subfields or {}
 
         def wants(section: str) -> bool:
             return not include or section in include
 
-        user_id = str(user.pk) if user and hasattr(user, "pk") else None
-        cached = get_cached_schema(app_name, model_name, user_id, object_id)
+        user_id = (
+            str(user.pk)
+            if user
+            and getattr(user, "is_authenticated", False)
+            and getattr(user, "pk", None) is not None
+            else None
+        )
+        resolved_tenant_id = (
+            tenant_id
+            or getattr(getattr(info, "context", None), "tenant_id", None)
+            or getattr(user, "tenant_id", None)
+        )
+        if resolved_tenant_id is not None:
+            resolved_tenant_id = str(resolved_tenant_id)
+
+        cached = get_cached_schema(
+            app_name,
+            model_name,
+            user_id,
+            object_id,
+            schema_name=self.schema_name,
+            tenant_id=resolved_tenant_id,
+        )
         if cached:
             return _project_schema_payload(cached, include, section_subfields)
 
@@ -130,13 +156,22 @@ class ModelSchemaExtractor(
         meta = model._meta
         graphql_meta = get_model_graphql_meta(model)
 
-        # Retrieve instance if object_id is provided
+        # Retrieve instance via visibility rules if object_id is provided
         instance = None
         if object_id:
+            resolved_info = info or SimpleNamespace(
+                context=SimpleNamespace(
+                    user=user,
+                    schema_name=self.schema_name,
+                    tenant_id=resolved_tenant_id,
+                )
+            )
             try:
-                instance = model.objects.get(pk=object_id)
-            except (model.DoesNotExist, ValueError):
-                pass
+                instance = get_visible_instance(
+                    resolved_info, model, object_id, self.schema_name
+                )
+            except (GraphQLError, ValueError, TypeError):
+                instance = None
 
         from graphene.utils.str_converters import to_camel_case
 
@@ -220,7 +255,15 @@ class ModelSchemaExtractor(
 
         # Cache result
         if should_cache_full_payload:
-            set_cached_schema(app_name, model_name, result, user_id, object_id)
+            set_cached_schema(
+                app_name,
+                model_name,
+                result,
+                user_id,
+                object_id,
+                schema_name=self.schema_name,
+                tenant_id=resolved_tenant_id,
+            )
 
         return _project_schema_payload(result, include, section_subfields)
 

@@ -71,26 +71,165 @@ def validate_regex_pattern(
     except re.error as e:
         raise FilterSecurityError(f"Invalid regex pattern: {e}")
 
-    # Check for known ReDoS patterns (catastrophic backtracking)
-    # These patterns can cause exponential time complexity
-    if check_redos:
-        redos_patterns = [
-            r"\(\.\*\)\+",  # (.*)+
-            r"\(\.\+\)\+",  # (.+)+
-            r"\(\[^\]]*\]\+\)\+",  # ([abc]+)+
-            r"\(.*\|.*\)\+",  # (a|b)+ with complex alternatives
-            r"\(\.\*\)\*",  # (.*)*
-            r"\(\.\+\)\*",  # (.+)*
-        ]
-
-        for dangerous in redos_patterns:
-            if re.search(dangerous, pattern):
-                raise FilterSecurityError(
-                    "Regex pattern contains potentially dangerous constructs that could cause "
-                    "catastrophic backtracking. Avoid nested quantifiers like (.*)+, (.+)+, etc."
-                )
+    # Check for structural ReDoS patterns (catastrophic backtracking)
+    if check_redos and _has_redos_construct(pattern):
+        raise FilterSecurityError(
+            "Regex pattern contains potentially dangerous constructs that could cause "
+            "catastrophic backtracking. Avoid nested quantifiers, backreferences, or quantified alternations."
+        )
 
     return pattern
+
+
+def _has_redos_construct(pattern: str) -> bool:
+    """Detect nested quantifiers, quantified alternations with wildcards, and backreferences."""
+    # Backreferences outside character classes (skipping escaped backslashes).
+    in_char_class = False
+    escaped = False
+    group_stack: list[dict[str, bool]] = []
+    last_atom_was_quantified_group = False
+    last_atom_quantified = False
+    i = 0
+    n = len(pattern)
+
+    def _mark_group_quantified(unbounded: bool) -> None:
+        if group_stack:
+            group_stack[-1]["has_quantifier"] = True
+            if unbounded:
+                group_stack[-1]["has_unbounded_quantifier"] = True
+
+    while i < n:
+        ch = pattern[i]
+        if escaped:
+            if not in_char_class and ch.isdigit() and ch != "0":
+                return True
+            escaped = False
+            last_atom_was_quantified_group = False
+            last_atom_quantified = False
+            i += 1
+            continue
+
+        if ch == "\\":
+            escaped = True
+            i += 1
+            continue
+
+        if ch == "[" and not in_char_class:
+            in_char_class = True
+            last_atom_was_quantified_group = False
+            last_atom_quantified = False
+            i += 1
+            continue
+        if ch == "]" and in_char_class:
+            in_char_class = False
+            last_atom_was_quantified_group = False
+            last_atom_quantified = False
+            i += 1
+            continue
+        if in_char_class:
+            i += 1
+            continue
+
+        if ch == "(":
+            # Detect group prefix (?...) without mistaking '?' for a quantifier.
+            group_stack.append(
+                {
+                    "has_quantifier": False,
+                    "has_unbounded_quantifier": False,
+                    "has_alternation": False,
+                    "has_wildcard": False,
+                }
+            )
+            last_atom_was_quantified_group = False
+            last_atom_quantified = False
+            if i + 1 < n and pattern[i + 1] == "?":
+                i += 2
+                continue
+            i += 1
+            continue
+
+        if ch == ")":
+            closed = group_stack.pop() if group_stack else None
+            # Check if this closing group is immediately quantified.
+            j = i + 1
+            quant_is_unbounded = False
+            is_quantified = False
+            if j < n and pattern[j] in ("*", "+"):
+                is_quantified = True
+                quant_is_unbounded = True
+            elif j < n and pattern[j] == "{":
+                end_brace = pattern.find("}", j + 1)
+                if end_brace != -1:
+                    inner = pattern[j + 1 : end_brace]
+                    if "," in inner or inner.strip().isdigit():
+                        is_quantified = True
+                        quant_is_unbounded = "," in inner and inner.split(",", 1)[1].strip() == ""
+            elif j < n and pattern[j] == "?" and not (
+                last_atom_quantified
+            ):
+                # Optional group (...)?
+                is_quantified = False
+
+            if is_quantified and closed is not None:
+                if closed["has_quantifier"]:
+                    return True
+                if closed["has_alternation"]:
+                    return True
+                if group_stack:
+                    group_stack[-1]["has_quantifier"] = True
+                    if quant_is_unbounded:
+                        group_stack[-1]["has_unbounded_quantifier"] = True
+                last_atom_was_quantified_group = True
+            else:
+                if closed is not None and closed["has_quantifier"] and group_stack:
+                    group_stack[-1]["has_quantifier"] = True
+                last_atom_was_quantified_group = False
+            last_atom_quantified = is_quantified
+            i += 1
+            continue
+
+        if ch == "|":
+            if group_stack:
+                group_stack[-1]["has_alternation"] = True
+            last_atom_was_quantified_group = False
+            last_atom_quantified = False
+            i += 1
+            continue
+
+        if ch in ("*", "+"):
+            if last_atom_quantified:
+                # e.g. a** or consecutive quantifiers without lazy marker
+                return True
+            _mark_group_quantified(unbounded=True)
+            last_atom_quantified = True
+            i += 1
+            continue
+
+        if ch == "?":
+            # Lazy quantifier after */+/{...}
+            if last_atom_quantified:
+                last_atom_quantified = False
+            else:
+                _mark_group_quantified(unbounded=False)
+            i += 1
+            continue
+
+        if ch == "{":
+            end_brace = pattern.find("}", i + 1)
+            if end_brace != -1:
+                inner = pattern[i + 1 : end_brace]
+                if "," in inner or inner.strip().isdigit():
+                    unbounded = "," in inner and inner.split(",", 1)[1].strip() == ""
+                    _mark_group_quantified(unbounded=unbounded)
+                    last_atom_quantified = True
+                    i = end_brace + 1
+                    continue
+
+        last_atom_was_quantified_group = False
+        last_atom_quantified = False
+        i += 1
+
+    return False
 
 
 def validate_filter_depth(

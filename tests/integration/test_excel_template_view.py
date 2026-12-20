@@ -8,6 +8,7 @@ from unittest.mock import patch
 
 import pytest
 from django.contrib.auth import get_user_model
+from django.contrib.auth.models import Permission
 from django.template import TemplateDoesNotExist
 from django.test import RequestFactory, override_settings
 
@@ -50,6 +51,9 @@ def test_model_excel_template_view_returns_excel_response():
 
         User = get_user_model()
         user = User.objects.create_user(username="excel_user", password="pass12345")
+        user.user_permissions.add(
+            Permission.objects.get(codename="view_testcustomer")
+        )
         token = JWTManager.generate_token(user)["token"]
 
         customer = TestCustomer.objects.create(

@@ -86,7 +86,6 @@ GRAPHQL_ENDPOINTS = ['/graphql/', '/graphql']
 # Configuration JWT
 JWT_AUTH_HEADER_PREFIX = 'Bearer'
 JWT_AUTH_HEADER_NAME = 'HTTP_AUTHORIZATION'
-JWT_USER_CACHE_TIMEOUT = 300  # 5 minutes
 
 # =============================================================================
 # AUDIT LOGGING

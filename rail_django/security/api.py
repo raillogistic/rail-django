@@ -1,3 +1,4 @@
+import logging
 from typing import Optional, Any
 from django.http import HttpRequest
 from .events.types import SecurityEvent, EventType, Severity, Outcome, Resource
@@ -5,6 +6,9 @@ from .events.builder import event, EventBuilder
 from .events.bus import get_event_bus
 from .context import SecurityContext
 from .middleware.context import get_security_context
+from ..utils.network import is_unidentified_proxy
+
+logger = logging.getLogger(__name__)
 
 
 class SecurityAPI:
@@ -100,15 +104,24 @@ class SecurityAPI:
         reason: str = "Invalid credentials"
     ) -> Any:  # Returns DetectionResult but typed Any to avoid circular imports
         """Log failed authentication attempt."""
-        from .anomaly.detector import get_anomaly_detector
+        from .anomaly.detector import DetectionResult, get_anomaly_detector
         from .context import get_client_ip
 
-        # Check for brute force
-        detector = get_anomaly_detector()
-        detection = detector.check_login_failure(
-            client_ip=get_client_ip(request),
-            username=username
-        )
+        shared_address = is_unidentified_proxy(request)
+        if shared_address:
+            logger.warning(
+                "Login failure behind a proxy missing from RAIL_DJANGO_TRUSTED_PROXIES: "
+                "the address is not blocked because its users cannot be told apart."
+            )
+        try:
+            detection = get_anomaly_detector().check_login_failure(
+                client_ip=get_client_ip(request),
+                username=username,
+                allow_block=not shared_address,
+            )
+        except Exception as exc:
+            logger.warning("Login failure counter unavailable: %s", exc)
+            detection = DetectionResult(detected=False)
 
         self.emit(
             EventType.AUTH_LOGIN_FAILURE,

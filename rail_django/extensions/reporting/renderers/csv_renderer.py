@@ -14,6 +14,8 @@ import csv
 import io
 from typing import Any, Optional
 
+from rail_django.utils.sanitization import sanitize_spreadsheet_value
+
 from .base import ExportRenderer
 
 
@@ -83,12 +85,15 @@ class CsvRenderer(ExportRenderer):
         writer = csv.writer(output, delimiter=delimiter)
 
         if include_header:
-            header = [label_map.get(name, name) for name in column_names]
+            header = [
+                sanitize_spreadsheet_value(str(label_map.get(name, name)))
+                for name in column_names
+            ]
             writer.writerow(header)
 
         for row in rows:
             writer.writerow([
-                self._format_value(row.get(name))
+                sanitize_spreadsheet_value(self._format_value(row.get(name)))
                 for name in column_names
             ])
 

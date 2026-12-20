@@ -34,6 +34,7 @@ from ..async_jobs import (
     hash_payload,
     job_access_allowed,
     parse_iso_datetime,
+    remove_expired_job_files,
     resolve_managed_job_file,
 )
 from ...utils.sanitization import sanitize_filename_basic
@@ -229,11 +230,11 @@ def _run_pdf_job(job_id: str) -> None:
     request = _build_job_request(job.get("owner_id"))
     client_data = payload.get("client_data") or {}
     setattr(request, "rail_template_client_data", client_data)
-    context = _build_template_context(
-        request, instance, template_def, client_data, pk=str(pk) if pk else None
-    )
 
     try:
+        context = _build_template_context(
+            request, instance, template_def, client_data, pk=str(pk) if pk else None
+        )
         pdf_bytes = render_pdf(
             template_def.content_template,
             context,
@@ -254,6 +255,7 @@ def _run_pdf_job(job_id: str) -> None:
         return
 
     storage_dir = _get_pdf_storage_dir(async_settings)
+    remove_expired_job_files(storage_dir, timeout)
     filename = payload.get("filename") or template_def.url_path.replace("/", "-")
     filename = _sanitize_filename(filename)
     file_path = storage_dir / f"{job_id}.pdf"

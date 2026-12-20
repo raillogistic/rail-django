@@ -1,11 +1,18 @@
 """Operation-wide validation for the framework's GraphQL HTTP execution path."""
 
-from graphql import ExecutionContext, MiddlewareManager, OperationType
+import time
+
+from graphql import ExecutionContext, GraphQLError, MiddlewareManager, OperationType
 from graphql.execution.collect_fields import collect_fields
 from graphql.execution.execute import get_field_def
 from graphql.pyutils import Path
 
+from ..config_proxy import get_setting
 from .middleware.performance import QueryComplexityMiddleware
+
+
+class _QueryTimeout(BaseException):
+    """Leaves the whole execution at once; an ``Exception`` would only null one field."""
 
 
 def _validated_limits(protected, error):
@@ -22,7 +29,31 @@ def _validated_limits(protected, error):
 class RailExecutionContext(ExecutionContext):
     """Analyze document limits once per execution; retain all object/field checks."""
 
+    _deadline = None
+
+    def execute_field(self, *args, **kwargs):
+        if self._deadline is not None and time.monotonic() > self._deadline:
+            raise _QueryTimeout
+        return super().execute_field(*args, **kwargs)
+
     def execute_operation(self, operation, root_value):
+        # Queries only: a mutation that already saved must still report its result.
+        if operation.operation != OperationType.QUERY:
+            return self._execute_checked(operation, root_value)
+        schema_name = getattr(self.context_value, "schema_name", None)
+        # shortcut: checked between fields, so one slow SQL statement runs to its end;
+        # set the database's own statement timeout to stop those.
+        seconds = get_setting("performance_settings.query_timeout", 30, schema_name)
+        self._deadline = time.monotonic() + seconds if seconds else None
+        try:
+            return self._execute_checked(operation, root_value)
+        except _QueryTimeout:
+            raise GraphQLError(
+                f"Query stopped after {seconds} seconds",
+                extensions={"code": "QUERY_TIMEOUT"},
+            ) from None
+
+    def _execute_checked(self, operation, root_value):
         manager = self.middleware_manager
         if manager is None:
             return super().execute_operation(operation, root_value)
@@ -40,10 +71,15 @@ class RailExecutionContext(ExecutionContext):
             error = None
             if (
                 checker.settings.enable_query_complexity_middleware
-                and operation.operation == OperationType.QUERY
+                and operation.operation
+                in (
+                    OperationType.QUERY,
+                    OperationType.MUTATION,
+                    OperationType.SUBSCRIPTION,
+                )
             ):
                 selectors = checker.limited_query_selectors()
-                if fields is None and selectors and root_type:
+                if fields is None and root_type:
                     fields = collect_fields(
                         self.schema,
                         self.fragments,
@@ -53,10 +89,15 @@ class RailExecutionContext(ExecutionContext):
                     )
                 operation_name = operation.name.value.lower() if operation.name else ""
                 for alias, nodes in (fields or {}).items():
-                    if (
-                        operation_name in selectors
+                    matches_selector = (
+                        not selectors
+                        or operation_name in selectors
                         or nodes[0].name.value.lower() in selectors
-                    ) and get_field_def(self.schema, root_type, nodes[0]) is not None:
+                    )
+                    if (
+                        matches_selector
+                        and get_field_def(self.schema, root_type, nodes[0]) is not None
+                    ):
                         protected[alias] = nodes
                 if protected:
                     alias, nodes = next(iter(protected.items()))

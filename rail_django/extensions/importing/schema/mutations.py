@@ -20,6 +20,7 @@ from ..services import (
     parse_uploaded_file,
     patch_import_rows,
     recompute_batch_counters,
+    require_batch_access,
     require_import_access,
     resolve_template_descriptor,
     run_simulation,
@@ -187,7 +188,9 @@ class CreateModelImportBatchMutation(graphene.Mutation):
 
         user = getattr(info.context, "user", None)
         user_id = require_import_access(user, app_label=app_label, model_name=model_name)
-        descriptor = resolve_template_descriptor(app_label=app_label, model_name=model_name)
+        descriptor = resolve_template_descriptor(
+            app_label=app_label, model_name=model_name, user=user
+        )
         expected_template_id = descriptor["template_id"]
         expected_version = descriptor["exact_version"]
 
@@ -238,10 +241,13 @@ class CreateModelImportBatchMutation(graphene.Mutation):
                 max_rows=descriptor["max_rows"],
                 max_file_size_bytes=descriptor["max_file_size_bytes"],
             )
+            schema_name = getattr(info.context, "schema_name", "default") or "default"
             stage_parsed_rows(
                 batch=batch,
                 parsed_rows=parsed_file.rows,
                 descriptor=descriptor,
+                info=info,
+                schema_name=schema_name,
             )
             recompute_batch_counters(batch)
             batch.status = (
@@ -302,13 +308,24 @@ class UpdateModelImportBatchMutation(graphene.Mutation):
             return {"ok": False, "batch": None, "rows": [], "issues": []}
 
         user = getattr(info.context, "user", None)
-        user_id = require_import_access(
-            user, app_label=batch.app_label, model_name=batch.model_name
-        )
+        user_id = require_batch_access(user, batch)
 
         descriptor = resolve_template_descriptor(
-            app_label=batch.app_label, model_name=batch.model_name
+            app_label=batch.app_label, model_name=batch.model_name, user=user
         )
+        if batch.status == ImportBatchStatus.COMMITTED:
+            return {
+                "ok": False,
+                "batch": batch,
+                "rows": [],
+                "issues": [
+                    _issue_payload(
+                        code=ImportIssueCode.UNKNOWN_ERROR,
+                        message="Batch is already committed. Upload the file again.",
+                        stage=ImportIssueStage.COMMIT,
+                    )
+                ],
+            }
         touched_rows = []
         validation_summary = None
         simulation_summary = None
@@ -323,10 +340,13 @@ class UpdateModelImportBatchMutation(graphene.Mutation):
                 for patch in patches_input
             ]
             touched_rows = patch_import_rows(batch, patches)
+            schema_name = getattr(info.context, "schema_name", "default") or "default"
             validate_patched_rows(
                 batch=batch,
                 descriptor=descriptor,
                 row_numbers=[row.row_number for row in touched_rows],
+                info=info,
+                schema_name=schema_name,
             )
             recompute_batch_counters(batch)
             validation_summary = _validation_summary(batch)
@@ -371,7 +391,9 @@ class UpdateModelImportBatchMutation(graphene.Mutation):
                     ],
                 }
             try:
-                commit_summary = commit_batch(batch=batch, descriptor=descriptor)
+                commit_summary = commit_batch(
+                    batch=batch, descriptor=descriptor, info=info
+                )
             except ImportServiceError as exc:
                 issue = ImportIssue.objects.create(
                     batch=batch,
@@ -437,9 +459,7 @@ class DeleteModelImportBatchMutation(graphene.Mutation):
             return {"ok": False, "deleted_batch_id": None}
 
         user = getattr(info.context, "user", None)
-        user_id = require_import_access(
-            user, app_label=batch.app_label, model_name=batch.model_name
-        )
+        user_id = require_batch_access(user, batch)
         deleted_batch_id = str(batch.id)
         batch.delete()
         log_import_event(

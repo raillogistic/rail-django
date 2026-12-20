@@ -328,6 +328,7 @@ class ModelSchemaQuery(graphene.ObjectType):
             object_id=objectId,
             include_sections=requested_sections,
             include_section_subfields=requested_section_subfields,
+            info=info,
         )
 
     def resolve_customMutation(
@@ -456,6 +457,11 @@ class ModelSchemaQuery(graphene.ObjectType):
         if not isinstance(nested, list):
             nested = []
 
+        try:
+            self._resolve_model_class(info, app, model)
+        except GraphQLError as exc:
+            return {"ok": False, "reason": str(exc), "contract": None}
+
         extractor = DetailContractExtractor(
             schema_name=getattr(info.context, "schema_name", "default")
         )
@@ -479,7 +485,7 @@ class ModelSchemaQuery(graphene.ObjectType):
             return {
                 "ok": False,
                 "reason": "Access denied",
-                "contract": contract,
+                "contract": None,
             }
         return {"ok": True, "reason": None, "contract": contract}
 
@@ -575,8 +581,12 @@ class ModelSchemaQuery(graphene.ObjectType):
         extractor = ModelSchemaExtractor(
             schema_name=getattr(info.context, "schema_name", "default")
         )
+        try:
+            app_config = apps.get_app_config(app)
+        except LookupError as exc:
+            raise GraphQLError(f"App '{app}' not found.") from exc
         schemas = []
-        for model in apps.get_app_config(app).get_models():
+        for model in app_config.get_models():
             if not _user_can_discover_model(model, user):
                 continue
             try:

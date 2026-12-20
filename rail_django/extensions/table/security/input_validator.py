@@ -7,11 +7,6 @@ import re
 SCRIPT_PATTERN = re.compile(r"<\s*script", re.IGNORECASE)
 
 
-def sanitize_text(value: str) -> str:
-    sanitized = SCRIPT_PATTERN.sub("", value)
-    return sanitized.replace("<", "").replace(">", "")
-
-
 def validate_payload(payload: dict) -> list[str]:
     errors: list[str] = []
     for key, value in payload.items():

@@ -4,6 +4,7 @@ Protected audit views for accessing logs and security information.
 These views are protected and require authentication + admin privileges.
 """
 
+import csv
 import logging
 from collections import deque
 from datetime import datetime, timezone, timedelta
@@ -11,7 +12,12 @@ from typing import Any
 
 from django.conf import settings
 from django.db.models import Count, Q
-from django.http import HttpRequest, HttpResponse, JsonResponse
+from django.http import (
+    HttpRequest,
+    HttpResponse,
+    JsonResponse,
+    StreamingHttpResponse,
+)
 from django.shortcuts import render
 from django.utils.decorators import method_decorator
 from django.views import View
@@ -20,6 +26,7 @@ from django.views.decorators.csrf import csrf_exempt
 from rail_django.extensions.audit import audit_logger
 from rail_django.extensions.audit.models import get_audit_event_model
 from rail_django.security.events.types import EventType, Severity
+from rail_django.utils.sanitization import sanitize_spreadsheet_value
 
 logger = logging.getLogger(__name__)
 
@@ -163,7 +170,6 @@ class AuditAPIView(View):
     Protected API endpoint for accessing audit logs with rich filtering.
     """
 
-    @method_decorator(csrf_exempt)
     @method_decorator(require_audit_access)
     def dispatch(self, *args, **kwargs):
         return super().dispatch(*args, **kwargs)
@@ -250,7 +256,7 @@ class AuditAPIView(View):
         # Filter by user_id
         user_id = request.GET.get("user_id")
         if user_id:
-            queryset = queryset.filter(user_id=int(user_id))
+            queryset = queryset.filter(user_id=str(user_id))
 
         # Filter by username (partial match)
         username = request.GET.get("username")
@@ -271,6 +277,10 @@ class AuditAPIView(View):
         outcome = request.GET.get("outcome")
         if outcome:
             queryset = queryset.filter(additional_data__outcome=outcome)
+
+        success = request.GET.get("success")
+        if success in {"true", "false"}:
+            queryset = queryset.filter(success=success == "true")
 
         # Filter by date range
         date_from = request.GET.get("date_from")
@@ -336,12 +346,59 @@ class AuditAPIView(View):
         }
 
 
+class _CsvLine:
+    """File-like object that hands each written line back to the caller."""
+
+    def write(self, value: str) -> str:
+        return value
+
+
+class AuditExportView(AuditAPIView):
+    """Download the filtered audit events as CSV."""
+
+    FIELDS = (
+        "id",
+        "timestamp",
+        "event_type",
+        "severity",
+        "user_id",
+        "username",
+        "client_ip",
+        "request_method",
+        "request_path",
+        "success",
+        "error_message",
+    )
+
+    def get(self, request: HttpRequest) -> HttpResponse:
+        try:
+            rows = (
+                self._apply_filters(request, get_audit_event_model().objects.all())
+                .order_by("-timestamp")
+                .values_list(*self.FIELDS)
+            )
+        except ValueError as e:
+            return JsonResponse(
+                {"error": f"Invalid parameter: {e}", "code": "INVALID_PARAMETER"},
+                status=400,
+            )
+        writer = csv.writer(_CsvLine())
+
+        def lines():
+            yield writer.writerow(self.FIELDS)
+            for row in rows.iterator(chunk_size=2000):
+                yield writer.writerow([sanitize_spreadsheet_value(v) for v in row])
+
+        response = StreamingHttpResponse(lines(), content_type="text/csv; charset=utf-8")
+        response["Content-Disposition"] = 'attachment; filename="audit-events.csv"'
+        return response
+
+
 class AuditStatsView(View):
     """
     Protected API endpoint for audit statistics and aggregations.
     """
 
-    @method_decorator(csrf_exempt)
     @method_decorator(require_audit_access)
     def dispatch(self, *args, **kwargs):
         return super().dispatch(*args, **kwargs)
@@ -351,7 +408,18 @@ class AuditStatsView(View):
         Get audit statistics for the specified period.
         """
         try:
-            hours = int(request.GET.get("hours", 24))
+            try:
+                hours = int(request.GET.get("hours", 24))
+            except (TypeError, ValueError):
+                return JsonResponse(
+                    {"error": "hours must be an integer", "code": "INVALID_PARAMETER"},
+                    status=400,
+                )
+            if hours <= 0 or hours > 720:
+                return JsonResponse(
+                    {"error": "hours must be between 1 and 720", "code": "INVALID_PARAMETER"},
+                    status=400,
+                )
             since = datetime.now(timezone.utc) - timedelta(hours=hours)
 
             AuditModel = get_audit_event_model()
@@ -398,6 +466,10 @@ class AuditStatsView(View):
                     "total_events": queryset.count(),
                     "by_event_type": event_type_counts,
                     "by_severity": severity_counts,
+                    "by_success": queryset.aggregate(
+                        successful=Count("id", filter=Q(success=True)),
+                        failed=Count("id", filter=Q(success=False)),
+                    ),
                     "top_risky_ips": top_risky_ips,
                     "top_users": top_users,
                     "high_severity_count": high_severity_count,
@@ -418,7 +490,6 @@ class SecurityReportView(View):
     Protected API endpoint for security reports.
     """
 
-    @method_decorator(csrf_exempt)
     @method_decorator(require_audit_access)
     def dispatch(self, *args, **kwargs):
         return super().dispatch(*args, **kwargs)
@@ -428,7 +499,18 @@ class SecurityReportView(View):
         Generate a security report for the specified period.
         """
         try:
-            hours = int(request.GET.get("hours", 24))
+            try:
+                hours = int(request.GET.get("hours", 24))
+            except (TypeError, ValueError):
+                return JsonResponse(
+                    {"error": "hours must be an integer", "code": "INVALID_PARAMETER"},
+                    status=400,
+                )
+            if hours <= 0 or hours > 720:
+                return JsonResponse(
+                    {"error": "hours must be between 1 and 720", "code": "INVALID_PARAMETER"},
+                    status=400,
+                )
             since = datetime.now(timezone.utc) - timedelta(hours=hours)
             AuditModel = get_audit_event_model()
             queryset = AuditModel.objects.filter(timestamp__gte=since)
@@ -521,7 +603,6 @@ class AuditEventDetailView(View):
     Protected API endpoint for viewing a single audit event.
     """
 
-    @method_decorator(csrf_exempt)
     @method_decorator(require_audit_access)
     def dispatch(self, *args, **kwargs):
         return super().dispatch(*args, **kwargs)
@@ -556,7 +637,6 @@ class AuditEventDetailView(View):
                         "request_path": event.request_path,
                         "request_method": event.request_method,
                         "additional_data": event.additional_data,
-                        "session_id": event.session_id,
                         "success": event.success,
                         "error_message": event.error_message,
                     },
@@ -577,7 +657,6 @@ class AuditEventTypesView(View):
     Protected API endpoint for listing available event types and severities.
     """
 
-    @method_decorator(csrf_exempt)
     @method_decorator(require_audit_access)
     def dispatch(self, *args, **kwargs):
         return super().dispatch(*args, **kwargs)
@@ -635,7 +714,6 @@ class LogViewerAPIView(View):
     Protected API endpoint for reading raw log files.
     """
 
-    @method_decorator(csrf_exempt)
     @method_decorator(require_audit_access)
     def dispatch(self, *args, **kwargs):
         return super().dispatch(*args, **kwargs)
@@ -670,9 +748,7 @@ class LogViewerAPIView(View):
         file_path = Path(log_dir) / filename
 
         if not file_path.exists():
-            return JsonResponse(
-                {"error": "Log file not found", "path": str(file_path)}, status=404
-            )
+            return JsonResponse({"error": "Log file not found"}, status=404)
 
         try:
             # Read last N lines efficiently
@@ -702,6 +778,7 @@ def get_audit_urls():
         path("audit/logs/", LogDashboardView.as_view(), name="log_viewer"),
         path("audit/logs/api/", LogViewerAPIView.as_view(), name="log_viewer_api"),
         path("audit/", AuditAPIView.as_view(), name="audit_api"),
+        path("audit/export/", AuditExportView.as_view(), name="audit_export"),
         path("audit/stats/", AuditStatsView.as_view(), name="audit_stats"),
         path(
             "audit/security-report/",

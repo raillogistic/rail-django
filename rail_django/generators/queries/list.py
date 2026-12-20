@@ -185,9 +185,24 @@ def generate_list_query(
         def relay_resolver(root: Any, info: graphene.ResolveInfo, **kwargs):
             self._enforce_model_permission(info, model, "list", graphql_meta)
             graphql_meta.ensure_operation_access("list", info=info)
+            user = getattr(info.context, "user", None)
+            filter_keys = [
+                k
+                for k, v in kwargs.items()
+                if v is not None and k not in RESERVED_QUERY_ARGS
+            ]
+            if filter_keys:
+                from ...security.field_permissions import check_paths_readable
+
+                check_paths_readable(user, model, filter_keys)
             manager = getattr(model, manager_name)
             queryset = manager.all()
             queryset = self._apply_tenant_scope(queryset, info, model, operation="list")
+            if graphql_meta.has_custom_resolver("list"):
+                queryset = graphql_meta.apply_custom_resolver(
+                    "list", queryset, info, **kwargs
+                )
+            queryset = self.optimizer.optimize_queryset(queryset, info, model)
             return queryset
 
         return DjangoFilterConnectionField(

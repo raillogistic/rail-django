@@ -252,7 +252,7 @@ def _extract_unique_constraint_fields(
 ) -> list[str]:
     fields: list[str] = []
 
-    match = re.search(r"UNIQUE constraint failed: ([\\w\\., ]+)", error_msg)
+    match = re.search(r"UNIQUE constraint failed: ([\w\., ]+)", error_msg)
     if match:
         cols = [part.strip() for part in match.group(1).split(",")]
         for col in cols:
@@ -260,7 +260,7 @@ def _extract_unique_constraint_fields(
             fields.append(_map_column_to_field(model, col_name) or col_name)
 
     if not fields:
-        match = re.search(r"Key \\(([^\\)]+)\\)=\\([^\\)]+\\) already exists", error_msg)
+        match = re.search(r"Key \(([^\)]+)\)=\([^\)]+\) already exists", error_msg)
         if match:
             cols = [c.strip() for c in match.group(1).split(",")]
             for col_name in cols:
@@ -280,7 +280,7 @@ def _extract_not_null_field(error_msg: str) -> Optional[str]:
     )
     if match:
         return match.group(1)
-    match = re.search(r"NOT NULL constraint failed: ([\\w\\.]+)", error_msg)
+    match = re.search(r"NOT NULL constraint failed: ([\w\.]+)", error_msg)
     if match:
         return match.group(1).split(".")[-1]
     match = re.search(r"Column '([^']+)' cannot be null", error_msg)

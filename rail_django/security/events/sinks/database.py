@@ -1,5 +1,6 @@
 import ipaddress
 import logging
+import threading
 from typing import TYPE_CHECKING
 from .base import EventSink
 
@@ -47,18 +48,19 @@ class DatabaseSink(EventSink):
     """Writes events to the AuditEventModel."""
 
     def __init__(self, batch_size: int = 1):
-        self.batch_size = batch_size
+        self.batch_size = max(1, int(batch_size or 1))
         self._buffer: list = []
+        self._lock = threading.Lock()
 
     def write(self, event: "SecurityEvent") -> None:
         from rail_django.extensions.audit.models import get_audit_event_model
 
         try:
             AuditEvent = get_audit_event_model()
-            AuditEvent.objects.create(
+            record = AuditEvent(
                 event_type=event.event_type.value,
                 severity=event.severity.value,
-                user_id=event.user_id,
+                user_id=str(event.user_id) if event.user_id is not None else None,
                 username=event.username,
                 client_ip=_normalize_client_ip(event.client_ip),
                 user_agent=event.user_agent[:500] if event.user_agent else None,
@@ -80,5 +82,30 @@ class DatabaseSink(EventSink):
                 success=event.outcome.value == "success",
                 error_message=event.error_message,
             )
+            batch_to_flush: list = []
+            with self._lock:
+                self._buffer.append(record)
+                if len(self._buffer) >= self.batch_size:
+                    batch_to_flush = self._buffer
+                    self._buffer = []
+            if batch_to_flush:
+                AuditEvent.objects.bulk_create(batch_to_flush)
         except Exception as e:
             logger.error(f"Failed to write event to database: {e}")
+
+    def flush(self) -> None:
+        from rail_django.extensions.audit.models import get_audit_event_model
+
+        with self._lock:
+            if not self._buffer:
+                return
+            batch_to_flush = self._buffer
+            self._buffer = []
+        try:
+            AuditEvent = get_audit_event_model()
+            AuditEvent.objects.bulk_create(batch_to_flush)
+        except Exception as e:
+            logger.error(f"Failed to flush buffered audit events: {e}")
+
+    def close(self) -> None:
+        self.flush()

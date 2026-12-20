@@ -10,6 +10,9 @@ from __future__ import annotations
 import hashlib
 import json
 import tempfile
+import threading
+import time
+import uuid
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -22,6 +25,7 @@ from django.core.cache import cache
 from django.http import HttpRequest
 from django.utils import timezone
 
+from ..utils.cache import shared_cache
 from ..utils.datetime_utils import parse_iso_datetime as _parse_iso_datetime
 
 
@@ -65,6 +69,23 @@ def resolve_managed_job_file(
     return candidate
 
 
+def remove_expired_job_files(storage_dir: Path, max_age_seconds: int) -> None:
+    """
+    Delete job files older than their job.
+
+    The cache entry that names a file expires with the job, so the age of the file is
+    the only way to find it later. Only files named after a job id are touched.
+    """
+    oldest = time.time() - max_age_seconds
+    for path in Path(storage_dir).iterdir():
+        try:
+            uuid.UUID(path.stem)
+            if path.is_file() and path.stat().st_mtime < oldest:
+                path.unlink()
+        except (ValueError, OSError):
+            continue
+
+
 def parse_iso_datetime(
     value: Optional[str], *, make_aware: bool = False
 ) -> Optional[datetime]:
@@ -89,6 +110,15 @@ def job_access_allowed(
         return False
     if getattr(user, "is_superuser", False):
         return True
+    job_tenant = job.get("tenant_id")
+    if job_tenant is not None:
+        req_tenant = (
+            request.get("tenant_id")
+            if isinstance(request, dict)
+            else getattr(request, "tenant_id", None)
+        )
+        if str(req_tenant) != str(job_tenant):
+            return False
     owner_id = job.get("owner_id")
     return bool(owner_id and str(owner_id) == str(getattr(user, "id", "")))
 
@@ -100,11 +130,14 @@ def build_job_request(owner_id: Optional[Any]) -> HttpRequest:
     if owner_id:
         try:
             user_model = get_user_model()
-            user = user_model.objects.filter(pk=owner_id).first()
+            user = user_model.objects.filter(pk=owner_id, is_active=True).first()
         except Exception:
             user = None
     request.user = user or AnonymousUser()
     return request
+
+
+_UPDATE_LOCK = threading.Lock()
 
 
 @dataclass(frozen=True)
@@ -121,30 +154,33 @@ class JobCache:
         return f"{self.payload_prefix}:{job_id}"
 
     def get_job(self, job_id: str) -> Optional[dict[str, Any]]:
-        return cache.get(self.job_key(job_id))
+        return shared_cache().get(self.job_key(job_id))
 
     def set_job(self, job_id: str, job: dict[str, Any], *, timeout: int) -> None:
-        cache.set(self.job_key(job_id), job, timeout=timeout)
+        shared_cache().set(self.job_key(job_id), job, timeout=timeout)
 
     def update_job(
         self, job_id: str, updates: dict[str, Any], *, timeout: int
     ) -> Optional[dict[str, Any]]:
-        job = self.get_job(job_id)
-        if not job:
-            return None
-        job.update(updates)
-        self.set_job(job_id, job, timeout=timeout)
-        return job
+        # shortcut: one lock per process; updates from two worker processes can
+        # still overwrite each other, use a cache lock if jobs ever run in parallel.
+        with _UPDATE_LOCK:
+            job = self.get_job(job_id)
+            if not job:
+                return None
+            job.update(updates)
+            self.set_job(job_id, job, timeout=timeout)
+            return job
 
     def delete_job(self, job_id: str) -> None:
-        cache.delete(self.job_key(job_id))
-        cache.delete(self.payload_key(job_id))
+        shared_cache().delete(self.job_key(job_id))
+        shared_cache().delete(self.payload_key(job_id))
 
     def get_payload(self, job_id: str) -> Optional[dict[str, Any]]:
-        return cache.get(self.payload_key(job_id))
+        return shared_cache().get(self.payload_key(job_id))
 
     def set_payload(self, job_id: str, payload: dict[str, Any], *, timeout: int) -> None:
-        cache.set(self.payload_key(job_id), payload, timeout=timeout)
+        shared_cache().set(self.payload_key(job_id), payload, timeout=timeout)
 
 
 __all__ = [
@@ -155,4 +191,5 @@ __all__ = [
     "hash_payload",
     "job_access_allowed",
     "parse_iso_datetime",
+    "remove_expired_job_files",
 ]

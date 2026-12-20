@@ -9,6 +9,7 @@ import graphene
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError, models, transaction
 from graphene.types.unmountedtype import UnmountedType
+from graphql import GraphQLError
 
 from ...core.exceptions import GraphQLAutoError
 from ...core.meta import get_model_graphql_meta
@@ -17,6 +18,7 @@ from ...core.mutation_permissions import (
     get_mutation_access_config,
 )
 from ..introspector import MethodInfo
+from ..pipeline.steps.permissions import check_abac_permission
 from ..pipeline.utils import decode_global_id, lock_row
 from .errors import (
     MutationError,
@@ -55,6 +57,23 @@ def _infer_audit_operation(name: Optional[str]) -> str:
     if "create" in lowered or "add" in lowered:
         return "create"
     return "update"
+
+
+def _check_abac_method_permission(
+    info: Any, model: type[models.Model], operation: str, instance: Any = None
+) -> None:
+    context = getattr(info, "context", None)
+    denial_reason = check_abac_permission(
+        getattr(context, "user", None),
+        model,
+        f"{model._meta.app_label}.change_{model._meta.model_name}",
+        operation,
+        instance=instance,
+        request=context,
+        info=info,
+    )
+    if denial_reason:
+        raise GraphQLError(denial_reason)
 
 
 def _infer_guard_operation(
@@ -245,6 +264,11 @@ def convert_method_to_mutation(
             **kwargs,
         ):
             try:
+                # A rule declared on the method replaces the default model permission.
+                if get_mutation_access_config(method) is None:
+                    self._enforce_model_permission(
+                        info, model, guard_operation, graphql_meta
+                    )
                 scoped = self._apply_tenant_scope(
                     model.objects.all(),
                     info,
@@ -255,6 +279,10 @@ def convert_method_to_mutation(
                 graphql_meta.ensure_operation_access(
                     guard_operation, info=info, instance=instance
                 )
+                if get_mutation_access_config(method) is None:
+                    _check_abac_method_permission(
+                        info, model, guard_operation, instance=instance
+                    )
                 permission_errors = _validate_mutation_access(
                     info,
                     method,
@@ -483,6 +511,11 @@ def generate_method_mutation(
         @classmethod
         def _execute_method(cls, model, method_name, id, input, info):
             try:
+                # A rule declared on the method replaces the default model permission.
+                if get_mutation_access_config(method) is None:
+                    self._enforce_model_permission(
+                        info, model, guard_operation, graphql_meta
+                    )
                 scoped = self._apply_tenant_scope(
                     model.objects.all(),
                     info,
@@ -493,6 +526,10 @@ def generate_method_mutation(
                 graphql_meta.ensure_operation_access(
                     guard_operation, info=info, instance=instance
                 )
+                if get_mutation_access_config(method) is None:
+                    _check_abac_method_permission(
+                        info, model, guard_operation, instance=instance
+                    )
                 permission_errors = _validate_mutation_access(
                     info,
                     method,

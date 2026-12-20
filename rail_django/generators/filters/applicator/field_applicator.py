@@ -22,7 +22,7 @@ def relation_aggregate(
 ) -> Subquery:
     """Aggregate a relation per parent, so several aggregates never multiply."""
     return Subquery(
-        model._base_manager.filter(pk=OuterRef(f"{prefix}pk"))
+        model._default_manager.filter(pk=OuterRef(f"{prefix}pk"))
         .order_by()
         .values("pk")
         .annotate(_rail_value=aggregate)
@@ -46,7 +46,8 @@ class FieldFilterApplicatorMixin:
 
         q = Q()
         outer_prefix = prefix
-        if self._is_to_many(model, field_name):
+        to_many_check_name = field_name[:-4] if field_name.endswith("_rel") else field_name
+        if self._is_to_many(model, to_many_check_name):
             # A join would repeat the parent once per matching related row.
             prefix = ""
         full_field_path = f"{prefix}{field_name}" if prefix else field_name
@@ -54,14 +55,25 @@ class FieldFilterApplicatorMixin:
         # Handle relation suffixes
         if field_name.endswith("_rel"):
             relation_name = field_name[:-4]
-            relation_field = self._get_relation_field(model, relation_name)
-            related_model = getattr(relation_field, "related_model", None)
-            return self._build_q_from_where(
+            relation_field = self._require_allowed_relation(model, relation_name)
+            related_model = getattr(relation_field, "related_model", model)
+            related_qs = self._get_related_queryset(related_model)
+            if self._is_to_many(model, relation_name):
+                matching = self._filter_related(related_qs, filter_value)
+                return self._match_parents(
+                    model,
+                    outer_prefix,
+                    Q(**{f"{relation_field.name}__in": matching}),
+                )
+            rel_q = self._build_q_from_where(
                 filter_value,
-                related_model or model,
-                f"{prefix}{relation_name}__",
+                related_model,
+                f"{outer_prefix}{relation_name}__",
                 property_context=property_context,
             )
+            if self._is_related_model_scoped(related_model, related_qs):
+                rel_q &= Q(**{f"{outer_prefix}{relation_name}__in": related_qs})
+            return rel_q
 
         for suffix in ("_some", "_every", "_none"):
             if field_name.endswith(suffix):
@@ -86,6 +98,8 @@ class FieldFilterApplicatorMixin:
                 from django.contrib.postgres.fields import ArrayField
 
                 if isinstance(field_obj, ArrayField):
+                    if not self._is_filter_field_allowed(model, field_name):
+                        raise GraphQLError(f"Filter not allowed: {field_name}")
                     return self._build_array_field_q(full_field_path, filter_value)
             except ImportError:
                 pass
@@ -110,6 +124,8 @@ class FieldFilterApplicatorMixin:
             and self._is_property_field(model, field_name)
             and property_context is not None
         ):
+            if not self._is_filter_field_allowed(model, field_name):
+                raise GraphQLError(f"Filter not allowed: {field_name}")
             return self._build_property_q(
                 field_name,
                 filter_value,
@@ -206,7 +222,7 @@ class FieldFilterApplicatorMixin:
         """Match rows of ``model`` (reached through ``prefix``) without duplicating them."""
         return Q(
             Exists(
-                model._base_manager.filter(pk=OuterRef(f"{prefix}pk")).filter(condition)
+                model._default_manager.filter(pk=OuterRef(f"{prefix}pk")).filter(condition)
             )
         )
 
@@ -225,8 +241,8 @@ class FieldFilterApplicatorMixin:
         prefix: str,
     ) -> Q:
         """Build a ``_some`` / ``_every`` / ``_none`` condition as a subquery."""
-        relation = self._require_relation(model, relation_name)
-        related = relation.related_model._base_manager.all()
+        relation = self._require_allowed_relation(model, relation_name)
+        related = self._get_related_queryset(relation.related_model)
         matching = self._filter_related(related, where_input)
 
         def has(queryset: models.QuerySet) -> Q:
@@ -565,11 +581,15 @@ class FieldFilterApplicatorMixin:
         property_context: Optional[Dict[str, Any]] = None,
     ) -> Q:
         """Build Q object for count filter."""
-        relation = self._require_relation(model, relation_name)
+        relation = self._require_allowed_relation(model, relation_name)
+        related_qs = self._get_related_queryset(relation.related_model)
+        count_kwargs: Dict[str, Any] = {}
+        if self._is_related_model_scoped(relation.related_model, related_qs):
+            count_kwargs["filter"] = Q(**{f"{relation.name}__in": related_qs})
         name = f"{prefix}{relation_name}_count_annotation".replace("__", "_")
         if property_context is not None:
             property_context["annotations"][name] = relation_aggregate(
-                model, Count(relation.name), prefix
+                model, Count(relation.name, **count_kwargs), prefix
             )
         return self._build_numeric_q(name, filter_value)
 
@@ -678,10 +698,10 @@ class FieldFilterApplicatorMixin:
                 query = SearchQuery(query_text, config=config, search_type=search_type)
                 annotations = {
                     "_search_vector": vector,
-                    "_search_rank": SearchRank(vector, query),
                 }
                 q = Q(_search_vector=query)
                 if rank_threshold is not None:
+                    annotations["_search_rank"] = SearchRank(vector, query)
                     q &= Q(_search_rank__gte=rank_threshold)
                 return q, annotations
             except (ImportError, TypeError, ValueError) as e:

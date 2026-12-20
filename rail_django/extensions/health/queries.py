@@ -7,9 +7,11 @@ performance metrics, and schema management operations.
 
 import logging
 from datetime import datetime, timezone
+from functools import wraps
 from typing import Optional
 
 import graphene
+from django.conf import settings
 from graphene import Boolean, Field, Int, ObjectType, String
 from graphene import List as GrapheneList
 from graphql.error import GraphQLError
@@ -25,6 +27,32 @@ from .checker import health_checker
 from .graphql_types import HealthReportType, HealthStatusType, SystemMetricsType
 
 logger = logging.getLogger(__name__)
+
+
+def _clamp_limit(limit: Optional[int], default: int = 10, max_limit: int = 500) -> int:
+    try:
+        value = int(limit if limit is not None else default)
+    except (TypeError, ValueError):
+        value = default
+    return max(1, min(value, max_limit))
+
+
+def _staff_only(resolver):
+    """Same rule as the REST health pages: metrics describe the server, not user data."""
+
+    @wraps(resolver)
+    def wrapper(self, info, **kwargs):
+        context = getattr(info, "context", None)
+        user = getattr(context, "user", None)
+        if not getattr(settings, "HEALTH_DIAGNOSTICS_PUBLIC", False) and not (
+            user
+            and getattr(user, "is_authenticated", False)
+            and (getattr(user, "is_staff", False) or getattr(user, "is_superuser", False))
+        ):
+            raise GraphQLError("Staff privileges required")
+        return resolver(self, info, **kwargs)
+
+    return wrapper
 
 
 class PerformanceQuery(ObjectType):
@@ -64,6 +92,7 @@ class PerformanceQuery(ObjectType):
         description="Get query complexity and depth statistics",
     )
 
+    @_staff_only
     def resolve_execution_time_distribution(
         self, info, time_window_minutes: int = 60, **kwargs
     ):
@@ -77,9 +106,10 @@ class PerformanceQuery(ObjectType):
         Returns:
             PerformanceDistributionType with percentile data
         """
+        window = _clamp_limit(time_window_minutes, default=60, max_limit=10080)
         try:
             distribution = performance_collector.get_execution_time_distribution(
-                time_window_minutes
+                window
             )
             return PerformanceDistributionType(
                 p50=distribution.p50,
@@ -96,6 +126,7 @@ class PerformanceQuery(ObjectType):
             logger.error(f"Execution time distribution query failed: {e}")
             return PerformanceDistributionType()
 
+    @_staff_only
     def resolve_most_frequent_queries(self, info, limit: int = 10, **kwargs):
         """
         Resolve most frequently executed queries.
@@ -107,8 +138,9 @@ class PerformanceQuery(ObjectType):
         Returns:
             List of QueryFrequencyStatsType ordered by call count
         """
+        safe_limit = _clamp_limit(limit, default=10)
         try:
-            queries = performance_collector.get_most_frequent_queries(limit)
+            queries = performance_collector.get_most_frequent_queries(safe_limit)
             return [
                 QueryFrequencyStatsType(
                     query_hash=q.query_hash,
@@ -134,6 +166,7 @@ class PerformanceQuery(ObjectType):
             logger.error(f"Most frequent queries query failed: {e}")
             return []
 
+    @_staff_only
     def resolve_slowest_queries(self, info, limit: int = 10, **kwargs):
         """
         Resolve slowest queries by average execution time.
@@ -145,8 +178,9 @@ class PerformanceQuery(ObjectType):
         Returns:
             List of QueryFrequencyStatsType ordered by average execution time
         """
+        safe_limit = _clamp_limit(limit, default=10)
         try:
-            queries = performance_collector.get_slowest_queries(limit)
+            queries = performance_collector.get_slowest_queries(safe_limit)
 
             return [
                 QueryFrequencyStatsType(
@@ -173,6 +207,7 @@ class PerformanceQuery(ObjectType):
             logger.error(f"Slowest queries query failed: {e}")
             return []
 
+    @_staff_only
     def resolve_recent_slow_queries(self, info, limit: int = 20, **kwargs):
         """
         Resolve recent slow query alerts.
@@ -184,8 +219,9 @@ class PerformanceQuery(ObjectType):
         Returns:
             List of SlowQueryAlertType for recent slow queries
         """
+        safe_limit = _clamp_limit(limit, default=20)
         try:
-            alerts = performance_collector.get_recent_slow_queries(limit)
+            alerts = performance_collector.get_recent_slow_queries(safe_limit)
             return [
                 SlowQueryAlertType(
                     query_hash=alert.query_hash,
@@ -203,6 +239,7 @@ class PerformanceQuery(ObjectType):
             logger.error(f"Recent slow queries query failed: {e}")
             return []
 
+    @_staff_only
     def resolve_complexity_stats(self, info, **kwargs):
         """
         Resolve query complexity statistics.
@@ -256,6 +293,7 @@ class HealthQuery(ObjectType):
         description="Advanced performance monitoring queries",
     )
 
+    @_staff_only
     def resolve_performance(self, info, **kwargs):
         """
         Resolve performance monitoring queries.
@@ -265,6 +303,7 @@ class HealthQuery(ObjectType):
         """
         return PerformanceQuery()
 
+    @_staff_only
     def resolve_health_status(self, info, **kwargs):
         """
         Resolve comprehensive health report.
@@ -289,6 +328,11 @@ class HealthQuery(ObjectType):
             )
         except Exception as e:
             logger.error(f"Health status query failed: {e}")
+            detail = (
+                f"Health check system error: {str(e)}"
+                if getattr(settings, "DEBUG", False)
+                else "Health check system error"
+            )
             return HealthReportType(
                 overall_status="unhealthy",
                 timestamp=datetime.now(timezone.utc).isoformat(),
@@ -296,9 +340,10 @@ class HealthQuery(ObjectType):
                 healthy_components=0,
                 degraded_components=0,
                 unhealthy_components=1,
-                recommendations=[f"Health check system error: {str(e)}"],
+                recommendations=[detail],
             )
 
+    @_staff_only
     def resolve_schema_health(self, info, **kwargs):
         """
         Resolve schema health status.
@@ -320,14 +365,20 @@ class HealthQuery(ObjectType):
             )
         except Exception as e:
             logger.error(f"Schema health query failed: {e}")
+            detail = (
+                f"Schema health check failed: {str(e)}"
+                if getattr(settings, "DEBUG", False)
+                else "Schema health check failed"
+            )
             return HealthStatusType(
                 component="schema",
                 status="unhealthy",
-                message=f"Schema health check failed: {str(e)}",
+                message=detail,
                 response_time_ms=0.0,
                 timestamp=datetime.now(timezone.utc).isoformat(),
             )
 
+    @_staff_only
     def resolve_system_metrics(self, info, **kwargs):
         """
         Resolve system performance metrics.
@@ -441,7 +492,10 @@ class RefreshSchemaMutation(graphene.Mutation):
             if (
                 not user
                 or not getattr(user, "is_authenticated", False)
-                or not getattr(user, "is_staff", False)
+                or not (
+                    getattr(user, "is_staff", False)
+                    or getattr(user, "is_superuser", False)
+                )
             ):
                 raise GraphQLError(
                     "Permission denied: staff authentication required to refresh schema"
@@ -489,4 +543,6 @@ class RefreshSchemaMutation(graphene.Mutation):
             raise
         except Exception as e:
             logger.error(f"Schema refresh failed: {e}", exc_info=True)
-            raise GraphQLError(f"Schema refresh failed: {e}")
+            if getattr(settings, "DEBUG", False):
+                raise GraphQLError(f"Schema refresh failed: {e}")
+            raise GraphQLError("Schema refresh failed.")

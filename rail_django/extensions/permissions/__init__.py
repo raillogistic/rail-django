@@ -31,7 +31,6 @@ from .queries import (
     PermissionQuery,
     PolicyDecisionInfo,
 )
-from .utils import setup_default_permissions
 
 __all__ = [
     # Base
@@ -59,6 +58,4 @@ __all__ = [
     "PolicyDecisionInfo",
     "PermissionExplanationInfo",
     "PermissionQuery",
-    # Utils
-    "setup_default_permissions",
 ]

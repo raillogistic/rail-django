@@ -56,10 +56,18 @@ class ABACManager:
     ) -> None:
         if not model_label or not policy_defs:
             return
-        prefix = model_label.replace(".", "_")
+        normalized_label = model_label.lower()
+        prefix = normalized_label.replace(".", "_")
         for raw in policy_defs:
             policy = self._coerce_policy(raw, prefix)
             if policy is not None:
+                policy.resource_conditions.setdefault(
+                    "model_label",
+                    MatchCondition(
+                        operator=ConditionOperator.EQ,
+                        value=normalized_label,
+                    ),
+                )
                 self._engine.register_policy(policy)
 
     def build_context(

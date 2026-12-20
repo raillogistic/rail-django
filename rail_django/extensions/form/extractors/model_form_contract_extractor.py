@@ -169,6 +169,7 @@ class ModelFormContractExtractor(FormConfigExtractor):
         nested_fields: list[str] | None = None,
         runtime_overrides: list[dict[str, Any]] | None = None,
         instance: Any = None,
+        info: Any = None,
     ) -> dict[str, Any]:
         values = self.extract_initial_values(
             app_name,
@@ -178,6 +179,7 @@ class ModelFormContractExtractor(FormConfigExtractor):
             include_nested=include_nested,
             nested_fields=nested_fields,
             instance=instance,
+            info=info,
         )
         values = self._apply_runtime_overrides(values, runtime_overrides or [])
         return {

@@ -3,6 +3,7 @@ Decorators for query optimization.
 """
 
 import time
+import warnings
 from functools import wraps
 from typing import Callable, Optional
 
@@ -25,17 +26,25 @@ def optimize_query(
     """
 
     def decorator(resolver_func: Callable) -> Callable:
+        if enable_caching:
+            warnings.warn(
+                "optimize_query(enable_caching=True) is deprecated and has no effect; "
+                "arbitrary resolvers enforce per-request authorization.",
+                DeprecationWarning,
+                stacklevel=2,
+            )
+
         @wraps(resolver_func)
         def wrapper(root, info: GraphQLResolveInfo, **kwargs):
             schema_name = getattr(info.context, "schema_name", None)
             optimizer = get_optimizer(schema_name)
             performance_monitor = get_performance_monitor(schema_name)
             # Result caching is bypassed: arbitrary resolvers contain authorization.
-            # DÇ¸marrer le monitoring
+            # Démarrer le monitoring
             start_time = time.time()
 
             try:
-                # Analyser la complexitÇ¸ si une limite est dÇ¸finie
+                # Analyser la complexité si une limite est définie
                 if complexity_limit is not None:
                     from ...security.graphql import (
                         GraphQLSecurityAnalyzer,
@@ -67,7 +76,7 @@ def optimize_query(
                 # Optimize queryset if it's a QuerySet
                 if isinstance(result, QuerySet) and hasattr(result, "model"):
                     result = optimizer.optimize_queryset(result, info, result.model)
-                # Enregistrer les mÇ¸triques de performance
+                # Enregistrer les métriques de performance
                 execution_time = time.time() - start_time
                 performance_monitor.record_query_performance(
                     query_name=info.field_name,

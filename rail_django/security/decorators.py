@@ -25,7 +25,8 @@ def audit(
             request = None
             info = kwargs.get("info") or (args[1] if len(args) > 1 else None)
             if hasattr(info, "context"):
-                request = getattr(info.context, "request", None)
+                ctx = info.context
+                request = getattr(ctx, "request", None) or ctx
 
             context = {}
             if include_args:

@@ -7,7 +7,7 @@ import logging
 import re
 import threading
 import traceback
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from datetime import datetime, timedelta
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -35,16 +35,18 @@ class ErrorTracker:
                  error_retention_hours: int = 168,
                  enable_pattern_detection: bool = True,
                  enable_trend_analysis: bool = True,
-                 alert_callbacks: list[Callable[[ErrorAlert], None]] = None):
+                 alert_callbacks: list[Callable[[ErrorAlert], None]] = None,
+                 max_patterns: int = 1000):
 
         self.max_errors_per_pattern = max_errors_per_pattern
         self.error_retention_hours = error_retention_hours
         self.enable_pattern_detection = enable_pattern_detection
         self.enable_trend_analysis = enable_trend_analysis
         self.alert_callbacks = alert_callbacks or []
+        self.max_patterns = max(1, int(max_patterns))
 
         self._errors: deque = deque(maxlen=10000)
-        self._error_patterns: dict[str, ErrorPattern] = {}
+        self._error_patterns: OrderedDict[str, ErrorPattern] = OrderedDict()
         self._error_counts: dict[ErrorCategory, deque] = defaultdict(lambda: deque(maxlen=1000))
 
         self._alert_thresholds = {
@@ -150,9 +152,14 @@ class ErrorTracker:
                 if len(buckets) >= 2:
                     rec_avg = sum(buckets[-3:]) / 3 if len(buckets) >= 3 else buckets[-1]
                     ear_avg = sum(buckets[:3]) / 3 if len(buckets) >= 3 else buckets[0]
-                    if rec_avg > ear_avg * 1.2: trend, chg = 'increasing', ((rec_avg - ear_avg) / ear_avg) * 100
-                    elif rec_avg < ear_avg * 0.8: trend, chg = 'decreasing', ((ear_avg - rec_avg) / ear_avg) * 100
-                    else: trend, chg = 'stable', 0.0
+                    if ear_avg == 0:
+                        trend, chg = ('increasing', 100.0) if rec_avg > 0 else ('stable', 0.0)
+                    elif rec_avg > ear_avg * 1.2:
+                        trend, chg = 'increasing', ((rec_avg - ear_avg) / ear_avg) * 100
+                    elif rec_avg < ear_avg * 0.8:
+                        trend, chg = 'decreasing', ((ear_avg - rec_avg) / ear_avg) * 100
+                    else:
+                        trend, chg = 'stable', 0.0
                     e_counts = defaultdict(int)
                     for e in cat_errors: e_counts[e.message[:50]] += 1
                     top = sorted(e_counts.items(), key=lambda x: x[1], reverse=True)[:5]
@@ -221,7 +228,12 @@ class ErrorTracker:
 
     def _update_error_patterns(self, occurrence: ErrorOccurrence):
         key = self._create_pattern_key(occurrence.message)
-        if key not in self._error_patterns: self._error_patterns[key] = ErrorPattern(pattern_id=key, category=occurrence.category, message_pattern=occurrence.message[:100], first_seen=occurrence.timestamp)
+        if key not in self._error_patterns:
+            while len(self._error_patterns) >= self.max_patterns:
+                self._error_patterns.popitem(last=False)
+            self._error_patterns[key] = ErrorPattern(pattern_id=key, category=occurrence.category, message_pattern=occurrence.message[:100], first_seen=occurrence.timestamp)
+        else:
+            self._error_patterns.move_to_end(key)
         p = self._error_patterns[key]
         p.occurrences.append(occurrence); p.last_seen, p.frequency = occurrence.timestamp, p.frequency + 1
         if occurrence.context.operation_name: p.affected_operations.add(occurrence.context.operation_name)

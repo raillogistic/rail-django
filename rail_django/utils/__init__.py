@@ -27,6 +27,7 @@ from .sanitization import (
     sanitize_query,
     sanitize_variables,
     sanitize_html,
+    sanitize_spreadsheet_value,
     escape_css,
     sanitize_log_value,
 )
@@ -73,6 +74,7 @@ __all__ = [
     "sanitize_query",
     "sanitize_variables",
     "sanitize_html",
+    "sanitize_spreadsheet_value",
     "escape_css",
     "sanitize_log_value",
     # Cache

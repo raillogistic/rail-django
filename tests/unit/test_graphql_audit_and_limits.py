@@ -78,7 +78,7 @@ def test_graphql_audit_records_mutations_by_default(monkeypatch):
     assert emitted.call_args.args[0].value == "data.create"
 
 
-def test_query_limits_skip_unlisted_queries_by_default():
+def test_query_limits_apply_to_every_query_by_default():
     middleware = QueryComplexityMiddleware(schema_name="test")
     middleware.complexity_analyzer.validate_query_limits = Mock(
         return_value=["too complex"]
@@ -90,10 +90,8 @@ def test_query_limits_skip_unlisted_queries_by_default():
         operation_name="CustomerSearch",
     )
 
-    result = middleware.resolve(lambda root, gql_info, **kwargs: "ok", None, info)
-
-    assert result == "ok"
-    middleware.complexity_analyzer.validate_query_limits.assert_not_called()
+    with pytest.raises(ValueError, match="too complex"):
+        middleware.resolve(lambda root, gql_info, **kwargs: "ok", None, info)
 
 
 def test_query_limits_apply_to_listed_queries():

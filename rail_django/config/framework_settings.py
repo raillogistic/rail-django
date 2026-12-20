@@ -12,7 +12,7 @@ from pathlib import Path
 from django.core.exceptions import ImproperlyConfigured
 from django.db.backends.signals import connection_created
 
-from rail_django.config.defaults import LIBRARY_DEFAULTS
+from rail_django.config.defaults import ENVIRONMENT_DEFAULTS, LIBRARY_DEFAULTS, merge_settings
 
 # Build paths inside the project like this: BASE_DIR / 'subdir'.
 # This BASE_DIR is a placeholder; the project's settings.py will redefine it
@@ -28,6 +28,8 @@ SECRET_KEY = os.environ.get("DJANGO_SECRET_KEY", DEFAULT_INSECURE_SECRET_KEY)
 DEBUG = os.environ.get("DJANGO_DEBUG", "False").lower() == "true"
 ENVIRONMENT = os.environ.get("ENVIRONMENT", "").strip().lower()
 IS_PRODUCTION_ENV = ENVIRONMENT in {"prod", "production"}
+IS_TESTING = any(arg in sys.argv for arg in ("test", "pytest")) or "pytest" in sys.modules
+_REQUIRE_PRODUCTION_SAFETY = IS_PRODUCTION_ENV or (not DEBUG and not IS_TESTING)
 
 def _split_env_list(raw_value: str) -> list[str]:
     if not raw_value:
@@ -196,9 +198,9 @@ CORS_ALLOWED_ORIGINS = _split_env_list(os.environ.get("CORS_ALLOWED_ORIGINS", ""
 
 def _validate_production_safety() -> None:
     """Fail fast on insecure defaults when running in production mode."""
-    if not IS_PRODUCTION_ENV:
+    if not _REQUIRE_PRODUCTION_SAFETY:
         return
-    if DEBUG:
+    if IS_PRODUCTION_ENV and DEBUG:
         raise ImproperlyConfigured("DJANGO_DEBUG must be False in production.")
     if SECRET_KEY == DEFAULT_INSECURE_SECRET_KEY:
         raise ImproperlyConfigured(
@@ -212,9 +214,15 @@ def _validate_production_safety() -> None:
 
 _validate_production_safety()
 
-# Load library defaults into Django settings
+# Load library defaults into Django settings (merge production defaults when not DEBUG/testing)
 RAIL_DJANGO_GRAPHQL = copy.deepcopy(LIBRARY_DEFAULTS)
-RAIL_DJANGO_GRAPHQL.setdefault("schema_settings", {})["enable_introspection"] = True
+if _REQUIRE_PRODUCTION_SAFETY:
+    RAIL_DJANGO_GRAPHQL = merge_settings(
+        RAIL_DJANGO_GRAPHQL,
+        copy.deepcopy(ENVIRONMENT_DEFAULTS.get("production", {})),
+    )
+if DEBUG or (IS_TESTING and not IS_PRODUCTION_ENV):
+    RAIL_DJANGO_GRAPHQL.setdefault("schema_settings", {})["enable_introspection"] = True
 
 # Metadata deploy version configuration
 RAIL_METADATA_DEPLOY_VERSION = {

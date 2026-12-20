@@ -9,9 +9,13 @@ import inspect
 import logging
 from typing import Any, Callable, Optional
 
+from django.core.exceptions import PermissionDenied
 from django.db import models
 from django.http import HttpRequest, JsonResponse
+from graphql import GraphQLError
 
+from ...generators.related_access import find_visible_instance
+from ..exporting.security import export_resolve_info
 from .registry import TemplateDefinition, TemplateAccessDecision, _clean_client_value
 from ...utils.request import resolve_request_user
 
@@ -48,6 +52,22 @@ def _resolve_request_user(request: HttpRequest):
     Retrieve a user from the request session or Authorization header.
     """
     return resolve_request_user(request, get_user_from_token=get_user_from_token)
+
+
+def find_request_instance(
+    request: HttpRequest, model: type[models.Model], pk: Any
+) -> Optional[models.Model]:
+    """Load the record to print, or None when the user cannot see it."""
+    _resolve_request_user(request)
+    try:
+        return find_visible_instance(
+            export_resolve_info(request),
+            model,
+            pk,
+            getattr(request, "schema_name", None) or "default",
+        )
+    except (GraphQLError, PermissionDenied):
+        return None
 
 
 def evaluate_template_access(
@@ -119,11 +139,13 @@ def evaluate_template_access(
                 status_code=403,
             )
 
-    if permission_manager and OperationType and template_def.model:
+    # Without a rule of its own, a template follows the rule for reading the record.
+    has_own_rule = bool(required_permissions or required_roles or template_def.guard)
+    if permission_manager and template_def.model and not has_own_rule:
         try:
             model_label = template_def.model._meta.label_lower
             permission_state = permission_manager.check_operation_permission(
-                user, model_label, OperationType.READ
+                user, model_label, OperationType.READ, obj=instance
             )
         except Exception as exc:
             logger.warning(

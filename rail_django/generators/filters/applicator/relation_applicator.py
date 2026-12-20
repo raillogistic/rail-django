@@ -124,7 +124,7 @@ class RelationFilterApplicatorMixin:
             raise GraphQLError(f"Filter not allowed: {target_field}")
 
         try:
-            subquery_qs = related_model._base_manager.filter(
+            subquery_qs = self._get_related_queryset(related_model).filter(
                 **{relation_field.remote_field.name: OuterRef("pk")}
             )
 
@@ -170,7 +170,7 @@ class RelationFilterApplicatorMixin:
         filter_json = exists_filter.get("filter")
 
         relation_field = self._require_allowed_relation(model, relation_name)
-        related = relation_field.related_model._base_manager.all()
+        related = self._get_related_queryset(relation_field.related_model)
         if filter_json:
             try:
                 filter_dict = self._parse_related_filter_input(filter_json)
@@ -195,9 +195,14 @@ class RelationFilterApplicatorMixin:
         return relation
 
     def _build_date_trunc_filter_q(
-        self, base_field: str, trunc_filter: Dict[str, Any]
+        self,
+        base_field: str,
+        trunc_filter: Dict[str, Any],
+        model: Optional[Type[models.Model]] = None,
     ) -> tuple[Q, Dict[str, Any]]:
         """Build Q object and annotations for date truncation filters."""
+        if model is not None and not self._resolve_filter_path(model, base_field):
+            raise GraphQLError(f"Filter not allowed: {base_field}")
         q, annotations = Q(), {}
         precision = trunc_filter.get("precision")
         if not precision:
@@ -295,9 +300,14 @@ class RelationFilterApplicatorMixin:
         return q, annotations
 
     def _build_date_extract_filter_q(
-        self, base_field: str, extract_filter: Dict[str, Any]
+        self,
+        base_field: str,
+        extract_filter: Dict[str, Any],
+        model: Optional[Type[models.Model]] = None,
     ) -> tuple[Q, Dict[str, Any]]:
         """Build Q object and annotations for date extraction filters."""
+        if model is not None and not self._resolve_filter_path(model, base_field):
+            raise GraphQLError(f"Filter not allowed: {base_field}")
         q, annotations = Q(), {}
         extract_functions = {
             "year": ExtractYear, "month": ExtractMonth, "day": ExtractDay,

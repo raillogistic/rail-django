@@ -12,6 +12,7 @@ Attributes:
 from __future__ import annotations
 
 import copy
+import re
 from typing import Any, Optional
 
 from django.db import models
@@ -19,7 +20,7 @@ from django.db import models
 from rail_django.core.meta import GraphQLMeta as GraphQLMetaBase
 from rail_django.core.decorators import action_form
 
-from ..security import _reporting_roles, _reporting_operations
+from ..security import _reporting_roles, _reporting_operations, dataset_is_visible_to_user
 
 
 class ReportingVisualizationTemplate(models.Model):
@@ -145,32 +146,30 @@ class ReportingVisualizationTemplate(models.Model):
 
     def _resolve_config(self, bindings: dict[str, str]) -> dict[str, Any]:
         """
-        Resolve placeholders in config_template with actual field bindings.
-
-        Replaces ``{{slot_name}}`` patterns with the bound field values.
-
-        Args:
-            bindings: Mapping of slot name to actual field path.
-
-        Returns:
-            Resolved configuration dictionary.
+        Resolve placeholders in config_template recursively without JSON string interpolation.
         """
-        import json
-        import re
+        placeholder_exact = re.compile(r"^\{\{(\w+)\}\}$")
+        placeholder_inline = re.compile(r"\{\{(\w+)\}\}")
 
-        config_str = json.dumps(self.config_template or {}, ensure_ascii=False)
-        for slot_name, field_value in bindings.items():
-            placeholder = "{{" + slot_name + "}}"
-            config_str = config_str.replace(placeholder, str(field_value))
+        def _substitute(node: Any) -> Any:
+            if isinstance(node, dict):
+                return {key: _substitute(value) for key, value in node.items()}
+            if isinstance(node, list):
+                return [_substitute(item) for item in node]
+            if isinstance(node, str):
+                exact_match = placeholder_exact.match(node)
+                if exact_match:
+                    slot = exact_match.group(1)
+                    return bindings[slot] if slot in bindings else None
+                return placeholder_inline.sub(
+                    lambda match: str(bindings[match.group(1)])
+                    if match.group(1) in bindings
+                    else "",
+                    node,
+                )
+            return copy.deepcopy(node)
 
-        # Warn about unresolved placeholders
-        unresolved = re.findall(r"\{\{(\w+)\}\}", config_str)
-        if unresolved:
-            # Replace unresolved with null
-            for name in unresolved:
-                config_str = config_str.replace("{{" + name + "}}", "null")
-
-        return json.loads(config_str)
+        return _substitute(self.config_template or {})
 
     @action_form(
         title="Instancier le template",
@@ -204,6 +203,7 @@ class ReportingVisualizationTemplate(models.Model):
         bindings: Optional[dict] = None,
         code: str = "",
         title_override: str = "",
+        context: Any = None,
     ) -> dict:
         """
         Create a ReportingVisualization from this template with bindings.
@@ -213,6 +213,7 @@ class ReportingVisualizationTemplate(models.Model):
             bindings: Mapping of slot names to actual field paths.
             code: Unique code for the new visualization.
             title_override: Optional title override.
+            context: Optional execution context for visibility and field checks.
 
         Returns:
             Dictionary with created visualization details.
@@ -221,6 +222,48 @@ class ReportingVisualizationTemplate(models.Model):
         from .dataset import ReportingDataset
 
         bindings = bindings or {}
+        if not isinstance(bindings, dict):
+            return {
+                "success": False,
+                "error": "Les bindings doivent etre un objet JSON.",
+            }
+
+        dataset = ReportingDataset.objects.filter(pk=dataset_id).first()
+        if dataset is None:
+            return {
+                "success": False,
+                "error": f"Dataset introuvable: {dataset_id}",
+            }
+
+        user = getattr(context, "user", None)
+        if context is not None and not dataset_is_visible_to_user(dataset, user):
+            return {
+                "success": False,
+                "error": "Acces refuse pour ce dataset.",
+            }
+
+        engine = dataset.build_engine(context=context)
+        declared_fields = (
+            {d.get("field") for d in (dataset.dimensions or []) if d.get("field")}
+            | {m.get("field") for m in (dataset.metrics or []) if m.get("field")}
+            | set((dataset.metadata or {}).get("record_fields") or [])
+            | set((dataset.metadata or {}).get("allowed_fields") or [])
+        )
+        for slot_name, raw_field in bindings.items():
+            if not isinstance(raw_field, str) or not raw_field.strip():
+                return {
+                    "success": False,
+                    "error": f"Champ invalide pour le slot '{slot_name}'.",
+                }
+            field_path = raw_field.strip()
+            if field_path not in declared_fields and not (
+                engine._validate_field_path(field_path)
+                and engine._is_readable(field_path)
+            ):
+                return {
+                    "success": False,
+                    "error": f"Champ non autorise pour le slot '{slot_name}': {field_path}",
+                }
 
         # Validate required slots
         for slot in (self.dimension_slots or []):

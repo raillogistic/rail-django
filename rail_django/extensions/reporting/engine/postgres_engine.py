@@ -74,11 +74,7 @@ class PostgresDatasetExecutionEngine(DatasetExecutionEngine):
 
             filter_q = None
             if metric.filter:
-                filter_q, _, _ = self._compile_filter_tree(
-                    metric.filter,
-                    quick_search="",
-                    allowed_fields=allowed_where_fields,
-                )
+                filter_q = self._compile_metric_filter(metric, allowed_where_fields)
 
             if agg_name == "count":
                 annotations[metric.name] = Count(expr_field, filter=filter_q)
@@ -94,12 +90,16 @@ class PostgresDatasetExecutionEngine(DatasetExecutionEngine):
                 continue
 
             agg_factory = PSQL_AGGREGATION_MAP.get(agg_name)
-            if not agg_factory:
-                # Fallback to parent map/error logic handled by parent if we called super(),
-                # but we are reimplementing the loop to intercept names.
-                raise ReportingError(f"Agregation non supportee (Postgres): {agg_name}")
-            
-            annotations[metric.name] = agg_factory(expr_field, filter_q=filter_q)
+            if agg_factory:
+                annotations[metric.name] = agg_factory(expr_field, filter_q=filter_q)
+                continue
+
+            annotations.update(
+                super()._build_annotations(
+                    [metric],
+                    allowed_where_fields=allowed_where_fields,
+                )
+            )
         return annotations
 
     def _apply_where(

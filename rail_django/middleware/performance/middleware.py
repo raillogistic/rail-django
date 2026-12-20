@@ -182,7 +182,8 @@ class GraphQLPerformanceMiddleware(MiddlewareMixin):
 
     def _is_graphql_request(self, request) -> bool:
         """Return True when the request targets GraphQL."""
-        if request.path.endswith("/graphql/") or request.path.endswith("/graphql"):
+        # "/graphql/" and "/graphql/<schema>/"
+        if "graphql" in request.path.rstrip("/").split("/")[-2:]:
             return True
         content_type = getattr(request, "content_type", "")
         return bool(content_type and "graphql" in content_type.lower())

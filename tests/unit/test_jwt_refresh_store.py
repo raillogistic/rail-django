@@ -19,8 +19,8 @@ def test_refresh_token_fallback_store_persists_between_calls():
         first = get_refresh_token_store()
         second = get_refresh_token_store()
 
-    first.rotate("family", "token", 60)
+    first.revoke_family("family", 60)
 
     assert first is second
-    assert second.ensure_active("family", "token", 60)
+    assert second.is_family_revoked("family")
     _get_refresh_token_store.cache_clear()

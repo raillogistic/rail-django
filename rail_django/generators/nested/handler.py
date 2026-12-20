@@ -11,7 +11,7 @@ import uuid
 from typing import Any, Optional
 
 import graphene
-from django.core.exceptions import ValidationError
+from django.core.exceptions import FieldDoesNotExist, PermissionDenied, ValidationError
 from django.db import models, transaction
 
 
@@ -84,12 +84,160 @@ class NestedOperationHandlerBase:
         return True
 
     def _assert_relation_operation_allowed(
-        self, model, field_name: str, operation: str
+        self,
+        model,
+        field_name: str,
+        operation: str,
+        info: Optional[graphene.ResolveInfo] = None,
     ) -> None:
         if not self._is_relation_operation_allowed(model, field_name, operation):
             from ..mutations.exceptions import NestedOperationDisabledError
 
             raise NestedOperationDisabledError(model.__name__, field_name)
+        if info is None:
+            return
+        graphql_meta = get_model_graphql_meta(model)
+        config = (
+            graphql_meta.get_relation_config(field_name)
+            if graphql_meta is not None
+            else None
+        )
+        op_name = str(operation or "").strip().lower()
+        op_config = getattr(config, op_name, None) if config is not None else None
+        req_perm = getattr(op_config, "require_permission", None)
+        if req_perm:
+            user = getattr(getattr(info, "context", None), "user", None)
+            has_perm = getattr(user, "has_perm", None)
+            if (
+                not user
+                or not getattr(user, "is_authenticated", False)
+                or not callable(has_perm)
+                or not has_perm(req_perm)
+            ):
+                raise PermissionDenied(f"Permission required: {req_perm}")
+
+    def _categorize_input_fields(
+        self,
+        model: type[models.Model],
+        processed_input: dict[str, Any],
+        *,
+        info: Optional[graphene.ResolveInfo] = None,
+        user: Any = None,
+        allow_self_created_by: bool = False,
+        parent_field: Optional[str] = None,
+    ) -> tuple[dict, dict, dict, dict]:
+        """Categorize validated input into regular, nested FK, m2m, and reverse fields."""
+        regular_fields, nested_fields, m2m_fields, reverse_fields = {}, {}, {}, {}
+        reverse_relations = self._get_reverse_relations(model)
+        parent_keys: set[str] = set()
+        if parent_field:
+            parent_keys.add(parent_field)
+            try:
+                pf = model._meta.get_field(parent_field)
+                parent_keys.add(getattr(pf, "attname", f"{parent_field}_id"))
+            except (FieldDoesNotExist, AttributeError):
+                parent_keys.add(f"{parent_field}_id")
+
+        user_pk = (
+            getattr(user, "pk", None)
+            if user is not None and getattr(user, "is_authenticated", False)
+            else None
+        )
+        tenant_fk_name = None
+        active_tenant_id = None
+        if info is not None:
+            try:
+                from ...extensions.multitenancy.applicator import get_tenant_field_config
+                from ...extensions.multitenancy.resolver import resolve_tenant_id
+                from ...extensions.multitenancy.settings import get_multitenancy_settings
+
+                mt_settings = get_multitenancy_settings(self.schema_name)
+                if mt_settings.enabled and mt_settings.isolation_mode == "row":
+                    tf = get_tenant_field_config(model, schema_name=self.schema_name)
+                    if tf is not None and tf.is_direct and tf.is_relation:
+                        resolved_tid = resolve_tenant_id(
+                            getattr(info, "context", None), schema_name=self.schema_name
+                        )
+                        if resolved_tid is not None:
+                            tenant_fk_name = tf.path
+                            active_tenant_id = resolved_tid
+            except Exception:
+                tenant_fk_name = None
+                active_tenant_id = None
+
+        for field_name, value in processed_input.items():
+            if field_name == "id" or field_name in parent_keys:
+                continue
+            if field_name in reverse_relations:
+                reverse_fields[field_name] = (reverse_relations[field_name], value)
+                continue
+            if not hasattr(model, field_name):
+                continue
+
+            try:
+                field = model._meta.get_field(field_name)
+            except (FieldDoesNotExist, AttributeError):
+                raise ValidationError(
+                    {
+                        field_name: (
+                            f"'{field_name}' is not an editable field on {model.__name__}."
+                        )
+                    }
+                )
+
+            if isinstance(field, (models.ForeignKey, models.OneToOneField)):
+                if not getattr(field, "editable", True):
+                    raise ValidationError(
+                        {field_name: f"Field '{field.name}' is not editable."}
+                    )
+                field_attname = getattr(field, "attname", field.name)
+                is_attname_input = (
+                    field_name == field_attname and field_name != field.name
+                )
+                if (
+                    allow_self_created_by
+                    and is_attname_input
+                    and field.name in ("created_by", "requested_by")
+                    and not isinstance(value, dict)
+                    and user_pk is not None
+                    and value == user_pk
+                ):
+                    regular_fields[field_attname] = value
+                elif (
+                    tenant_fk_name is not None
+                    and active_tenant_id is not None
+                    and field.name == tenant_fk_name
+                    and not isinstance(value, dict)
+                    and str(self._coerce_pk(value)) == str(active_tenant_id)
+                ):
+                    regular_fields[field_attname] = self._coerce_pk(value)
+                elif is_attname_input and not isinstance(value, dict):
+                    mapped = (
+                        {"disconnect": True}
+                        if value in (None, "")
+                        else {"connect": value}
+                    )
+                    nested_fields[field.name] = (field, mapped)
+                else:
+                    nested_fields[field.name] = (field, value)
+            elif isinstance(field, models.ManyToManyField):
+                if not getattr(field, "editable", True):
+                    raise ValidationError(
+                        {field_name: f"Field '{field.name}' is not editable."}
+                    )
+                m2m_fields[field_name] = (field, value)
+            elif getattr(field, "concrete", False) and getattr(field, "editable", True):
+                regular_fields[field_name] = value
+            else:
+                raise ValidationError(
+                    {
+                        field_name: (
+                            f"Field '{field_name}' cannot be assigned directly on {model.__name__}."
+                        )
+                    }
+                )
+
+        return regular_fields, nested_fields, m2m_fields, reverse_fields
 
     def _ensure_operation_access(
         self,
@@ -473,34 +621,52 @@ class NestedOperationHandlerBase:
             related_model = self._related_model(model, field_name)
             manager = getattr(instance, field_name)
             ids = data if isinstance(data, list) else [data]
-            for item in ids:
-                pk = self._coerce_pk(item)
-                obj = self._resolve_related_instance(
-                    field_name=field_name,
-                    related_model=related_model,
-                    pk=pk,
-                    info=info,
-                    operation="retrieve",
-                )
-                manager.add(obj)
+            pks = [self._coerce_pk(item) for item in ids]
+            objs = self._resolve_related_instances(
+                field_name=field_name,
+                related_model=related_model,
+                pks=pks,
+                info=info,
+                operation="retrieve",
+            )
+            if objs:
+                manager.add(*objs)
         elif is_reverse:
             # Reverse relation (OneToMany): set FK on related objects
-            # We need to find the related model and the FK field pointing to us
             rel = self._get_reverse_relations(model).get(field_name)
             if not rel:
                 return
             related_model = rel.related_model
             remote_field_name = rel.field.name
             ids = data if isinstance(data, list) else [data]
-            for item in ids:
-                pk = self._coerce_pk(item)
-                obj = self._resolve_related_instance(
-                    field_name=field_name,
-                    related_model=related_model,
-                    pk=pk,
-                    info=info,
-                    operation="update",
-                )
+            pks = [self._coerce_pk(item) for item in ids]
+            objs = self._resolve_related_instances(
+                field_name=field_name,
+                related_model=related_model,
+                pks=pks,
+                info=info,
+                operation="update",
+            )
+            target_parent_id = getattr(
+                instance, rel.field.target_field.attname, instance.pk
+            )
+            for obj in objs:
+                current_parent_id = getattr(obj, rel.field.attname, None)
+                if (
+                    current_parent_id is not None
+                    and current_parent_id != target_parent_id
+                ):
+                    graphql_meta = get_model_graphql_meta(model)
+                    rel_cfg = (
+                        graphql_meta.get_relation_config(field_name)
+                        if graphql_meta is not None
+                        else None
+                    )
+                    connect_cfg = getattr(rel_cfg, "connect", None)
+                    if not getattr(connect_cfg, "allow_reparent", True):
+                        raise PermissionDenied(
+                            f"Cannot re-parent {related_model.__name__} '{obj.pk}' via '{field_name}'."
+                        )
                 setattr(obj, remote_field_name, instance)
                 self._save_instance(obj)
         else:
@@ -524,16 +690,16 @@ class NestedOperationHandlerBase:
             related_model = self._related_model(model, field_name)
             manager = getattr(instance, field_name)
             ids = data if isinstance(data, list) else [data]
-            for item in ids:
-                pk = self._coerce_pk(item)
-                obj = self._resolve_related_instance(
-                    field_name=field_name,
-                    related_model=related_model,
-                    pk=pk,
-                    info=info,
-                    operation="retrieve",
-                )
-                manager.remove(obj)
+            pks = [self._coerce_pk(item) for item in ids]
+            objs = self._resolve_related_instances(
+                field_name=field_name,
+                related_model=related_model,
+                pks=pks,
+                info=info,
+                operation="retrieve",
+            )
+            if objs:
+                manager.remove(*objs)
         elif is_reverse:
             rel = self._get_reverse_relations(model).get(field_name)
             if not rel:
@@ -548,20 +714,19 @@ class NestedOperationHandlerBase:
                 nullable=bool(rel.field.null),
             )
             ids = data if isinstance(data, list) else [data]
-            for item in ids:
-                pk = self._coerce_pk(item)
-                obj = self._resolve_related_instance(
-                    field_name=field_name,
-                    related_model=related_model,
-                    pk=pk,
-                    info=info,
-                    operation="update",
-                )
-                if getattr(obj, rel.field.attname) != getattr(
-                    instance, rel.field.target_field.attname
-                ):
+            pks = [self._coerce_pk(item) for item in ids]
+            objs = self._resolve_related_instances(
+                field_name=field_name,
+                related_model=related_model,
+                pks=pks,
+                info=info,
+                operation="update",
+            )
+            expected_parent_id = getattr(instance, rel.field.target_field.attname)
+            for raw_pk, obj in zip(pks, objs):
+                if getattr(obj, rel.field.attname) != expected_parent_id:
                     # Belongs to another parent: not this update's to detach.
-                    self._raise_related_object_not_found(field_name, related_model, pk)
+                    self._raise_related_object_not_found(field_name, related_model, raw_pk)
                 setattr(obj, remote_field_name, None)
                 self._save_instance(obj)
         else:
@@ -664,9 +829,16 @@ class NestedOperationHandlerBase:
             remote_field_name = rel.field.name
             items = data if isinstance(data, list) else [data]
             for item_data in items:
-                # Set the back-link using Unified Input format
-                item_data[remote_field_name] = {"connect": str(instance.pk)}
-                self.handle_nested_create(related_model, item_data, info=info)
+                child_payload = (
+                    dict(item_data) if isinstance(item_data, dict) else item_data
+                )
+                self.handle_nested_create(
+                    related_model,
+                    child_payload,
+                    parent_instance=instance,
+                    parent_field=remote_field_name,
+                    info=info,
+                )
         else:
             # Singular FK/O2O: create a new object and set it
             field = model._meta.get_field(field_name)
@@ -692,6 +864,10 @@ class NestedOperationHandlerBase:
                         info=info,
                         operation="retrieve",
                     )
+                    if not getattr(instance, field_name).filter(pk=obj.pk).exists():
+                        raise PermissionDenied(
+                            f"{related_model.__name__} '{obj.pk}' is not attached to '{field_name}'."
+                        )
                     self.handle_nested_update(
                         related_model, item_data, obj, info=info
                     )
@@ -701,6 +877,9 @@ class NestedOperationHandlerBase:
                 return
             related_model = rel.related_model
             items = data if isinstance(data, list) else [data]
+            target_parent_id = getattr(
+                instance, rel.field.target_field.attname, instance.pk
+            )
             for item_data in items:
                 if "id" in item_data:
                     pk = self._coerce_pk(item_data["id"])
@@ -711,6 +890,10 @@ class NestedOperationHandlerBase:
                         info=info,
                         operation="retrieve",
                     )
+                    if getattr(obj, rel.field.attname, None) != target_parent_id:
+                        raise PermissionDenied(
+                            f"{related_model.__name__} '{obj.pk}' does not belong to parent '{field_name}'."
+                        )
                     self.handle_nested_update(related_model, item_data, obj, info=info)
         else:
             # Singular FK/O2O: update the linked object (or specified by id)
@@ -724,6 +907,10 @@ class NestedOperationHandlerBase:
                     info=info,
                     operation="retrieve",
                 )
+                if getattr(instance, field.attname, None) != obj.pk:
+                    raise PermissionDenied(
+                        f"{field.related_model.__name__} '{obj.pk}' is not attached to '{field_name}'."
+                    )
                 updated = self.handle_nested_update(
                     field.related_model, data, obj, info=info
                 )

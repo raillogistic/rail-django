@@ -122,7 +122,6 @@ GRAPHQL_ENDPOINTS = ['/graphql/', '/graphql']
 # Configuration JWT
 JWT_AUTH_HEADER_PREFIX = 'Bearer'
 JWT_AUTH_HEADER_NAME = 'HTTP_AUTHORIZATION'
-JWT_USER_CACHE_TIMEOUT = 300  # 5 minutes
 
 # Cookie-auth hardening for production.
 JWT_ALLOW_COOKIE_AUTH = env.bool("JWT_ALLOW_COOKIE_AUTH", default=True)
@@ -249,9 +248,11 @@ CACHES = {
     },
     'shared': {
         'BACKEND': 'django.core.cache.backends.filebased.FileBasedCache',
-        'LOCATION': str(CACHE_PATH),
-        'KEY_PREFIX': 'rail_django',
+        # Its own folder: a full 'default' cache deletes files at random.
+        'LOCATION': str(CACHE_PATH / 'shared'),
+        'KEY_PREFIX': 'rail_shared',
         'TIMEOUT': 3600,
+        'OPTIONS': {'MAX_ENTRIES': 20000},
     },
     'local': {
         'BACKEND': 'django.core.cache.backends.locmem.LocMemCache',
@@ -259,6 +260,19 @@ CACHES = {
         'TIMEOUT': 300,
     },
 }
+# Revoked sessions, MFA codes and permission changes must reach every worker.
+RAIL_DJANGO_SHARED_CACHE = 'shared'
+
+_REDIS_CHANNEL_URL = env("CHANNEL_LAYERS_REDIS_URL", default=env("REDIS_URL", default=""))
+if _REDIS_CHANNEL_URL:
+    CHANNEL_LAYERS = {
+        "default": {
+            "BACKEND": "channels_redis.core.RedisChannelLayer",
+            "CONFIG": {
+                "hosts": [_REDIS_CHANNEL_URL],
+            },
+        },
+    }
 
 # =============================================================================
 # LOGGING SÉCURISÉ
@@ -282,81 +296,59 @@ LOGGING = {
         },
     },
     "handlers": {
-        "file": {
-            "level": "INFO",
-            "class": "logging.handlers.RotatingFileHandler",
-            "filename": str(BASE_DIR / "logs" / "django.log"),
-            "maxBytes": 1024 * 1024 * 10,
-            "backupCount": 5,
-            "formatter": "verbose",
-        },
-        "security_file": {
-            "level": "INFO",
-            "class": "logging.handlers.RotatingFileHandler",
-            "filename": str(BASE_DIR / "logs" / "security.log"),
-            "maxBytes": 1024 * 1024 * 10,  # 10MB
-            "backupCount": 5,
-            "formatter": "security",
-        },
-        "audit_file": {
-            "level": "INFO",
-            "class": "logging.handlers.RotatingFileHandler",
-            "filename": str(BASE_DIR / "logs" / "audit.log"),
-            "maxBytes": 1024 * 1024 * 10,  # 10MB
-            "backupCount": 10,
-            "formatter": "audit",
-        },
-        "celery_file": {
-            "level": "INFO",
-            "class": "logging.handlers.RotatingFileHandler",
-            "filename": str(BASE_DIR / "logs" / "celery.log"),
-            "maxBytes": 1024 * 1024 * 10,  # 10MB
-            "backupCount": 5,
-            "formatter": "verbose",
-        },
         "console": {
             "level": "INFO",
             "class": "logging.StreamHandler",
             "formatter": "verbose",
         },
+        "security_console": {
+            "level": "INFO",
+            "class": "logging.StreamHandler",
+            "formatter": "security",
+        },
+        "audit_console": {
+            "level": "INFO",
+            "class": "logging.StreamHandler",
+            "formatter": "audit",
+        },
     },
     "loggers": {
         "": {
-            "handlers": ["console", "file"],
+            "handlers": ["console"],
             "level": "INFO",
         },
         "django": {
-            "handlers": ["console", "file"],
+            "handlers": ["console"],
             "level": "INFO",
             "propagate": False,
         },
         "rail_django": {
-            "handlers": ["console", "file"],
+            "handlers": ["console"],
             "level": env("RAIL_DJANGO_LOG_LEVEL", default="WARNING"),
             "propagate": False,
         },
         "rail_django.middleware": {
-            "handlers": ["security_file", "console"],
+            "handlers": ["security_console"],
             "level": "INFO",
             "propagate": False,
         },
         "audit": {
-            "handlers": ["audit_file"],
+            "handlers": ["audit_console"],
             "level": "INFO",
             "propagate": False,
         },
         "django.security": {
-            "handlers": ["security_file"],
+            "handlers": ["security_console"],
             "level": "INFO",
             "propagate": False,
         },
         "rail_django.security": {
-            "handlers": ["security_file"],
+            "handlers": ["security_console"],
             "level": "INFO",
             "propagate": False,
         },
         "celery": {
-            "handlers": ["console", "celery_file"],
+            "handlers": ["console"],
             "level": "INFO",
             "propagate": False,
         },

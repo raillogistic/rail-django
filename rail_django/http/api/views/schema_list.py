@@ -1,6 +1,7 @@
 "SchemaListAPIView implementation."
 
 import logging
+from django.conf import settings
 from django.http import HttpRequest, JsonResponse
 from .base import BaseAPIView
 from rail_django.core.registry import schema_registry
@@ -27,6 +28,8 @@ class SchemaListAPIView(BaseAPIView):
                 schemas = [s for s in schemas if app_filter in s.apps]
 
             if format_type == 'detailed':
+                admin_check = self._require_admin(request)
+                if admin_check: return admin_check
                 schema_data = [{'name': s.name, 'description': s.description, 'version': s.version, 'apps': s.apps, 'models': s.models, 'exclude_models': s.exclude_models, 'enabled': s.enabled, 'auto_discover': s.auto_discover, 'settings': s.settings, 'created_at': getattr(s, 'created_at', None), 'updated_at': getattr(s, 'updated_at', None)} for s in schemas]
             else:
                 schema_data = [{'name': s.name, 'description': s.description, 'version': s.version, 'enabled': s.enabled, 'apps_count': len(s.apps), 'models_count': len(s.models)} for s in schemas]
@@ -34,7 +37,8 @@ class SchemaListAPIView(BaseAPIView):
             return self.json_response({'schemas': schema_data, 'total_count': len(schema_data), 'enabled_count': len([s for s in schemas if s.enabled]), 'disabled_count': len([s for s in schemas if not s.enabled])})
         except Exception as e:
             logger.error(f"Error listing schemas: {e}")
-            return self.error_response(f"Failed to list schemas: {str(e)}", status=500)
+            msg = f"Failed to list schemas: {e}" if getattr(settings, "DEBUG", False) else "Failed to list schemas"
+            return self.error_response(msg, status=500)
 
     def post(self, request: HttpRequest) -> JsonResponse:
         """Create a new schema."""

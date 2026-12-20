@@ -13,6 +13,8 @@ from urllib.parse import unquote, urljoin, urlparse
 
 from django.conf import settings
 
+from rail_django.utils.network import SSRFError, safe_http_request, validate_outbound_url
+
 logger = logging.getLogger(__name__)
 
 # Optional WeasyPrint URL fetcher
@@ -21,8 +23,14 @@ try:
 
     WEASYPRINT_URL_FETCHER_AVAILABLE = True
 except ImportError:
-    default_url_fetcher = None
-    WEASYPRINT_URL_FETCHER_AVAILABLE = False
+    try:
+        from weasyprint.urls import URLFetcher
+
+        default_url_fetcher = URLFetcher()
+        WEASYPRINT_URL_FETCHER_AVAILABLE = True
+    except ImportError:
+        default_url_fetcher = None
+        WEASYPRINT_URL_FETCHER_AVAILABLE = False
 
 # Optional pydyf version guard (WeasyPrint 61.x expects >=0.11.0)
 try:
@@ -282,9 +290,6 @@ def _file_path_from_url(url: str) -> Optional[Path]:
 
 
 def _build_safe_url_fetcher(base_url: Optional[str]) -> Optional[Callable]:
-    if not default_url_fetcher:
-        return None
-
     allowlist = _templating_url_fetcher_allowlist()
     allowed_schemes = {str(item).lower() for item in allowlist.get("schemes") or []}
     allow_remote = bool(allowlist.get("allow_remote", False))
@@ -323,10 +328,39 @@ def _build_safe_url_fetcher(base_url: Optional[str]) -> Optional[Callable]:
             host = (parsed.hostname or base_host or "").lower()
             if not allow_remote and host not in allowed_hosts:
                 raise ValueError("Remote URL fetch blocked by allowlist")
+            allow_http = "http" in allowed_schemes
+            try:
+                validate_outbound_url(
+                    resolved_url,
+                    allow_http=allow_http,
+                    allowed_hosts=allowed_hosts or None,
+                    block_private_ips=True,
+                )
+                response = safe_http_request(
+                    "GET",
+                    resolved_url,
+                    allow_http=allow_http,
+                    allowed_hosts=allowed_hosts or None,
+                    block_private_ips=True,
+                    max_redirects=0,
+                    timeout=10.0,
+                )
+            except SSRFError as exc:
+                raise ValueError(f"Blocked outbound URL: {exc}") from exc
+            content_type = response.headers.get("Content-Type", "application/octet-stream")
+            mime_type = content_type.split(";", 1)[0].strip() or "application/octet-stream"
+            return {
+                "string": response.content,
+                "mime_type": mime_type,
+                "encoding": getattr(response, "encoding", None),
+                "redirected_url": resolved_url,
+            }
         elif file_path:
             if file_roots and not _path_within_roots(file_path, file_roots):
                 raise ValueError("File URL fetch blocked by allowlist")
 
+        if not default_url_fetcher:
+            raise ValueError("URL fetcher is unavailable for local scheme")
         return default_url_fetcher(resolved_url)
 
     return safe_fetcher

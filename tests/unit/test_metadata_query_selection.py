@@ -137,4 +137,5 @@ class TestMetadataQuerySelection(TestCase):
             object_id=None,
             include_sections={"fields", "filter_config"},
             include_section_subfields={"fields": {"name", "field_name"}},
+            info=info,
         )

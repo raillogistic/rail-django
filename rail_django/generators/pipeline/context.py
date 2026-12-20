@@ -159,7 +159,8 @@ class MutationContext:
     @property
     def request(self) -> Any:
         """Convenience accessor for the request object."""
-        return getattr(self.info.context, "request", self.info.context)
+        context = getattr(self.info, "context", None)
+        return getattr(context, "request", context)
 
     @property
     def model_name(self) -> str:

@@ -35,35 +35,30 @@ class GraphQLRateLimitMiddleware(MiddlewareMixin):
             logger.info("Rate limiting bypassed for GraphQL request (DEBUG=True)")
             return None
 
-        self._current_request = request
         result = self.rate_limiter.check("graphql", request=request)
         if not result.allowed:
-            return self._create_rate_limit_response("Trop de requÇºtes GraphQL", retry_after=result.retry_after)
+            return self._create_rate_limit_response(
+                "Trop de requÇºtes GraphQL",
+                retry_after=result.retry_after,
+                request=request,
+            )
 
-        if self._is_login_request(request):
-            result = self.rate_limiter.check("graphql_login", request=request)
-            if not result.allowed:
-                return self._create_rate_limit_response("Trop de tentatives de connexion", retry_after=result.retry_after)
         return None
 
     def _is_graphql_request(self, request: HttpRequest) -> bool:
         graphql_endpoints = getattr(settings, "GRAPHQL_ENDPOINTS", ["/graphql/", "/graphql"])
         return any(request.path.startswith(endpoint) for endpoint in graphql_endpoints)
 
-    def _is_login_request(self, request: HttpRequest) -> bool:
-        try:
-            if hasattr(request, "body") and request.body:
-                body = json.loads(request.body.decode("utf-8"))
-                query = body.get("query", "").lower()
-                return "login" in query or ("mutation" in query and "login" in query)
-        except Exception: pass
-        return False
-
-    def _create_rate_limit_response(self, message: str, retry_after: Optional[int] = None) -> HttpResponse:
+    def _create_rate_limit_response(
+        self,
+        message: str,
+        retry_after: Optional[int] = None,
+        request: Optional[HttpRequest] = None,
+    ) -> HttpResponse:
         try:
             from ...security import security
-            if hasattr(self, "_current_request"):
-                security.rate_limited(self._current_request, limit_type="graphql_auth")
+            if request is not None:
+                security.rate_limited(request, limit_type="graphql_auth")
         except Exception: pass
         response = HttpResponse(json.dumps({"errors": [{"message": message, "code": "RATE_LIMITED"}]}), content_type="application/json", status=429)
         if retry_after is not None: response["Retry-After"] = str(int(retry_after))

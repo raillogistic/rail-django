@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Optional
 
 from django.db import models
 
+from ...utils.network import get_client_ip
 from .types import AttributeSet
 
 if TYPE_CHECKING:
@@ -189,13 +190,7 @@ class EnvironmentAttributeProvider(BaseAttributeProvider):
 
     @staticmethod
     def _get_client_ip(request: "HttpRequest") -> Optional[str]:
-        meta = getattr(request, "META", {}) or {}
-        if not isinstance(meta, dict):
-            return None
-        xff = meta.get("HTTP_X_FORWARDED_FOR")
-        if xff:
-            return xff.split(",")[0].strip()
-        return meta.get("REMOTE_ADDR")
+        return get_client_ip(request, default=None)
 
 
 class ActionAttributeProvider(BaseAttributeProvider):

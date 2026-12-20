@@ -41,6 +41,7 @@ def test_database_sink_writes_null_ip_for_invalid_client_ip():
     ):
         sink.write(event)
 
-    kwargs = fake_model.objects.create.call_args.kwargs
-    assert kwargs["client_ip"] is None
+    # The record is built, then written with bulk_create (batch size 1: at once).
+    assert fake_model.call_args.kwargs["client_ip"] is None
+    fake_model.objects.bulk_create.assert_called_once()
 

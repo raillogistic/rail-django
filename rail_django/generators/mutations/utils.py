@@ -344,7 +344,7 @@ def wrap_with_audit(
         The wrapped function or the original if audit is not available
     """
     try:
-        from ..security.audit_logging import audit_data_modification
+        from ...security.audit_logging import audit_data_modification
 
         def audited_func(info, instance, *args, **kwargs):
             result = func(info, instance, *args, **kwargs)

@@ -106,6 +106,7 @@ class NestedFilterInputGenerator:
         self._placeholder_cache: Dict[str, Type[graphene.InputObjectType]] = {}
         self._in_progress: Dict[str, threading.Event] = {}
         self._generation_errors: Dict[str, Exception] = {}
+        self._model_name_claims: Dict[str, str] = {}
         self._cache_lock = threading.RLock()
         self._thread_local = threading.local()
 
@@ -216,8 +217,22 @@ class NestedFilterInputGenerator:
             self._placeholder_cache.clear()
             self._in_progress.clear()
             self._generation_errors.clear()
+            self._model_name_claims.clear()
         if hasattr(self._thread_local, "generation_stack"):
             delattr(self._thread_local, "generation_stack")
+
+    def _resolve_type_prefix(self, model: Type[models.Model]) -> str:
+        """Resolve GraphQL type prefix, disambiguating cross-app model name collisions."""
+        raw_name = model.__name__
+        model_label = self._get_model_label(model)
+        with self._cache_lock:
+            claimed = self._model_name_claims.get(raw_name)
+            if claimed is None or claimed == model_label:
+                self._model_name_claims[raw_name] = model_label
+                return raw_name
+        app_label = getattr(getattr(model, "_meta", None), "app_label", "app")
+        app_prefix = str(app_label).title().replace("_", "")
+        return f"{app_prefix}{raw_name}"
 
     def _evict_cache_if_needed(self) -> None:
         """Evict oldest cache entries if cache exceeds max size."""
@@ -247,7 +262,7 @@ class NestedFilterInputGenerator:
         Returns:
             GraphQL InputObjectType for filtering the model
         """
-        model_name = model.__name__
+        model_name = self._resolve_type_prefix(model)
         cache_key = (
             f"{self.schema_name}_{self._get_model_label(model)}_where_{depth}_"
             f"{self.max_nested_depth}_{int(self.enable_count_filters)}_"
@@ -615,7 +630,11 @@ class NestedFilterInputGenerator:
         depth: int,
     ) -> Type[graphene.InputObjectType]:
         """Create the WhereInput type with boolean operators."""
-        type_name = f"{model_name}WhereInput"
+        type_name = (
+            f"{model_name}WhereInput"
+            if depth == 0
+            else f"{model_name}WhereInputDepth{depth}"
+        )
         type_ref = [None]
 
         fields["AND"] = graphene.List(

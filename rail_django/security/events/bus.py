@@ -1,6 +1,8 @@
+import atexit
 import logging
 import queue
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import List, Optional
 from django.conf import settings
 from django.db import close_old_connections
@@ -25,6 +27,21 @@ class EventBus:
         self._running = False
         self._worker: Optional[threading.Thread] = None
         self._redactor: Optional["EventRedactor"] = None
+        self._webhook_executor: Optional[ThreadPoolExecutor] = ThreadPoolExecutor(
+            max_workers=2,
+            thread_name_prefix="rail-event-webhook",
+        )
+        self._webhook_semaphore = threading.BoundedSemaphore(256)
+        atexit.register(self._shutdown_webhook_executor)
+
+    def _shutdown_webhook_executor(self) -> None:
+        executor = getattr(self, "_webhook_executor", None)
+        if executor is not None:
+            self._webhook_executor = None
+            try:
+                executor.shutdown(wait=False)
+            except Exception:
+                pass
 
     def add_sink(self, sink: EventSink) -> "EventBus":
         """Add a sink to receive events."""
@@ -50,6 +67,10 @@ class EventBus:
         if self._worker:
             self._worker.join(timeout=5.0)
         self._flush_queue()
+        executor = getattr(self, "_webhook_executor", None)
+        if executor is not None:
+            self._webhook_executor = None
+            executor.shutdown(wait=True)
         for sink in self._sinks:
             sink.close()
 
@@ -85,8 +106,29 @@ class EventBus:
 
     def _dispatch(self, event: SecurityEvent) -> None:
         """Send event to all sinks."""
+        from .sinks.webhook import WebhookSink
+
         for sink in self._sinks:
             try:
+                if isinstance(sink, WebhookSink) or getattr(sink, "is_async_io", False):
+                    executor = self._webhook_executor
+                    if executor is not None and self._webhook_semaphore.acquire(blocking=False):
+                        def _run_webhook(s=sink, ev=event):
+                            try:
+                                s.write(ev)
+                            except Exception as exc:
+                                logger.error(f"Sink {s.__class__.__name__} failed: {exc}")
+                            finally:
+                                self._webhook_semaphore.release()
+
+                        try:
+                            executor.submit(_run_webhook)
+                        except Exception as exc:
+                            self._webhook_semaphore.release()
+                            logger.error(f"Sink {sink.__class__.__name__} failed: {exc}")
+                    else:
+                        logger.warning("Webhook sink queue saturated, dropping event")
+                    continue
                 sink.write(event)
             except Exception as e:
                 logger.error(f"Sink {sink.__class__.__name__} failed: {e}")
@@ -123,7 +165,8 @@ class EventRedactor:
     def _redact_dict(self, data: dict) -> dict:
         result = {}
         for key, value in data.items():
-            if key.lower() in self.fields:
+            lowered = str(key).lower()
+            if lowered in self.fields or any(f in lowered for f in self.fields):
                 result[key] = self.mask
             elif isinstance(value, dict):
                 result[key] = self._redact_dict(value)

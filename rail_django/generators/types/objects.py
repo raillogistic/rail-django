@@ -2,21 +2,33 @@
 Object type generation helpers.
 """
 
+import json
 import logging
 from typing import Any, Dict, List, Optional, Type
 
 import graphene
+from django.core.exceptions import PermissionDenied
 from django.db import models
 from django.db.models import Avg, Count, Max, Min, Sum
 from graphene_django import DjangoObjectType
+from graphql import GraphQLError
 
 from ...core.meta import get_model_graphql_meta
-from ...security.field_permissions import is_path_readable
+from ...core.security import get_authz_manager
+from ...core.settings import QueryGeneratorSettings
+from ...security.field_permissions import check_paths_readable, is_path_readable
 from ...utils.history import serialize_history_changes
 from .inheritance import inheritance_handler
 from ..introspector import ModelIntrospector
-from ..related_access import load_related, related_scope
-from .relation_counts import get_cached_relation_count
+from ..pipeline.tenant_applicator import TenantApplicator
+from ..related_access import enforce_view_permission, load_related, related_scope
+from .relation_counts import (
+    build_stats_annotations,
+    extract_selected_stats_fields,
+    get_cached_relation_count,
+    get_cached_relation_stats,
+    normalize_stats_result,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -29,35 +41,86 @@ class RowMutationPermissionsType(graphene.ObjectType):
     update_reason = graphene.String()
     delete_reason = graphene.String()
 
-try:
-    import graphql
-except Exception:
-    graphql = None
 
-try:
-    from promise import Promise
-except Exception:
-    Promise = None
+def _evaluate_row_permissions(
+    instance: models.Model,
+    model: type[models.Model],
+    info: Any,
+    schema_name: str,
+) -> dict[str, Any]:
+    """Evaluate update/delete permissions directly for a single row without full metadata extraction."""
+    context = getattr(info, "context", None)
+    user = getattr(context, "user", None)
+    if not user or not getattr(user, "is_authenticated", False):
+        return {
+            "can_update": False,
+            "can_delete": False,
+            "update_reason": "Authentication required",
+            "delete_reason": "Authentication required",
+        }
 
-_GRAPHQL_MAJOR = 0
-if graphql is not None:
-    try:
-        _GRAPHQL_MAJOR = int(str(graphql.__version__).split(".")[0])
-    except Exception:
-        _GRAPHQL_MAJOR = 0
+    graphql_meta = get_model_graphql_meta(model)
+    guards = getattr(graphql_meta, "_operation_guards", None) or {}
+    authz_settings = get_authz_manager(schema_name).settings
+    enable_authz = getattr(authz_settings, "enable_authorization", True)
+    is_superuser = bool(getattr(user, "is_superuser", False))
 
-
-def _resolve_promise(value):
-    if _GRAPHQL_MAJOR < 3:
-        return value
-    if Promise is None:
-        return value
-    if isinstance(value, Promise):
+    def check_op(op: str, codename: str) -> tuple[bool, Optional[str]]:
+        if not is_superuser and enable_authz and op not in guards and "*" not in guards:
+            perm = f"{model._meta.app_label}.{codename}_{model._meta.model_name}"
+            has_perm = getattr(user, "has_perm", None)
+            if not callable(has_perm) or not has_perm(perm):
+                return False, f"Permission required: {perm}"
         try:
-            return value.get()
-        except Exception:
-            return value
-    return value
+            graphql_meta.ensure_operation_access(op, info=info, instance=instance)
+        except (GraphQLError, PermissionDenied) as exc:
+            return False, str(getattr(exc, "message", None) or exc)
+        return True, None
+
+    can_update, update_reason = check_op("update", "change")
+    can_delete, delete_reason = check_op("delete", "delete")
+    return {
+        "can_update": can_update,
+        "can_delete": can_delete,
+        "update_reason": update_reason,
+        "delete_reason": delete_reason,
+    }
+
+
+def _resolve_relation_stats(
+    parent_instance: Any,
+    info: Any,
+    accessor_name: str,
+    related_model: type[models.Model],
+    numeric_field_names: list[str],
+    scope_related: Any,
+    schema_name: str,
+    filters: Any = None,
+) -> dict[str, Any]:
+    """Resolve `<relation>_stats` using batched cache or selective SQL aggregates."""
+    if not filters:
+        cached = get_cached_relation_stats(parent_instance, accessor_name)
+        if cached is not None:
+            return cached
+
+    related_manager = getattr(parent_instance, accessor_name)
+    queryset = related_manager.all()
+    queryset = scope_related(queryset, info, related_model, operation="read")
+    if filters:
+        queryset = _apply_related_filters(
+            queryset, filters, related_model, info, schema_name
+        )
+
+    _, selected_fields = extract_selected_stats_fields(info)
+    readable = _readable_fields(info, related_model, numeric_field_names)
+    annotations = build_stats_annotations(readable, selected_fields or None)
+    if not annotations:
+        return normalize_stats_result({}, readable, selected_fields or None)
+
+    aggregate_values = queryset.aggregate(**annotations)
+    return normalize_stats_result(
+        aggregate_values, readable, selected_fields or None
+    )
 
 
 def _is_numeric_model_field(field: models.Field) -> bool:
@@ -81,6 +144,140 @@ def _readable_fields(
     return [name for name in field_names if is_path_readable(user, model, name)]
 
 
+_RELATED_FILTER_SET_CACHE: dict[tuple[str, type[models.Model]], Any] = {}
+
+
+def _enforce_single_related_model_access(
+    info: Any,
+    related_model: type[models.Model],
+    schema_name: str,
+    query_settings: Any,
+) -> None:
+    context = getattr(info, "context", None)
+    decisions = getattr(context, "_rail_retrieve_access", None)
+    if not isinstance(decisions, dict):
+        decisions = {}
+        try:
+            context._rail_retrieve_access = decisions
+        except AttributeError:
+            pass
+    if related_model not in decisions:
+        related_meta = get_model_graphql_meta(related_model)
+        try:
+            enforce_view_permission(
+                info,
+                related_model,
+                "retrieve",
+                related_meta,
+                settings=query_settings or QueryGeneratorSettings.from_schema(schema_name),
+                authorization_settings=get_authz_manager(schema_name).settings,
+            )
+            decisions[related_model] = None
+        except GraphQLError as exc:
+            decisions[related_model] = exc.message
+    if decisions[related_model] is not None:
+        raise GraphQLError(decisions[related_model])
+
+
+def _resolve_single_related_object(
+    parent: Any,
+    attr_name: str,
+    related_model: type[models.Model],
+    info: Any,
+    schema_name: str,
+    query_settings: Any,
+) -> Any:
+    """Resolve a single FK/O2O/reverse-O2O object with view, guard, tenant, and custom-resolver checks."""
+    _enforce_single_related_model_access(info, related_model, schema_name, query_settings)
+    try:
+        related_obj = getattr(parent, attr_name)
+    except related_model.DoesNotExist:
+        return None
+    if related_obj is None:
+        return None
+
+    try:
+        TenantApplicator(schema_name).ensure_tenant_access(
+            related_obj, info, related_model, operation="retrieve"
+        )
+    except GraphQLError:
+        return None
+
+    related_meta = get_model_graphql_meta(related_model)
+    try:
+        related_meta.ensure_operation_access("retrieve", info=info, instance=related_obj)
+    except GraphQLError:
+        return None
+
+    has_retrieve = related_meta.has_custom_resolver("retrieve")
+    has_list = related_meta.has_custom_resolver("list")
+    if has_retrieve or has_list:
+        context = getattr(info, "context", None)
+        cache_map = getattr(context, "_rail_single_visible_cache", None)
+        if not isinstance(cache_map, dict):
+            cache_map = {}
+            try:
+                context._rail_single_visible_cache = cache_map
+            except AttributeError:
+                pass
+        cache_key = (related_model, getattr(related_obj, "pk", None))
+        if cache_key not in cache_map:
+            qs = TenantApplicator(schema_name).apply_tenant_scope(
+                related_model._default_manager.filter(pk=related_obj.pk),
+                info,
+                related_model,
+                operation="retrieve",
+            )
+            if has_retrieve:
+                qs = related_meta.apply_custom_resolver(
+                    "retrieve", qs, info, id=related_obj.pk
+                )
+            elif has_list:
+                qs = related_meta.apply_custom_resolver("list", qs, info)
+            cache_map[cache_key] = qs.exists()
+        if not cache_map[cache_key]:
+            return None
+
+    return related_obj
+
+
+def _apply_related_filters(
+    queryset: models.QuerySet,
+    filters: Any,
+    related_model: type[models.Model],
+    info: Any,
+    schema_name: str,
+) -> models.QuerySet:
+    """Validate and apply legacy JSON `filters` on related-model fields."""
+    parsed = filters
+    if isinstance(parsed, str):
+        try:
+            parsed = json.loads(parsed)
+        except ValueError as exc:
+            raise GraphQLError(f"Invalid filters JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise GraphQLError("Related field filters must be a JSON object.")
+    if not parsed:
+        return queryset
+
+    user = getattr(getattr(info, "context", None), "user", None)
+    check_paths_readable(user, related_model, list(parsed.keys()))
+
+    cache_key = (schema_name or "default", related_model)
+    filter_set_class = _RELATED_FILTER_SET_CACHE.get(cache_key)
+    if filter_set_class is None:
+        from ..filters import ModelFilterGenerator
+
+        filter_generator = ModelFilterGenerator(schema_name=schema_name or "default")
+        filter_set_class = filter_generator.generate_filter_set(related_model)
+        _RELATED_FILTER_SET_CACHE[cache_key] = filter_set_class
+
+    filter_set = filter_set_class(parsed, queryset=queryset)
+    if not filter_set.is_valid():
+        raise GraphQLError("Invalid related field filters.")
+    return filter_set.qs
+
+
 def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectType]:
     """
     Generates a GraphQL object type for a Django model.
@@ -95,25 +292,26 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
     maskable_fields = self._get_maskable_fields(model)
     scope_related = related_scope(self._apply_tenant_scope, self.schema_name, self)
     schema_name = self.schema_name
+    type_generator_ref = self
 
     # Get excluded fields for this model
     exclude_fields = self._get_excluded_fields(model)
 
-    # Create the Meta class for the DjangoObjectType
-    meta_attrs = {
-        "model": model,
-        "exclude_fields": exclude_fields,
-        "convert_choices_to_enum": False,
-        "interfaces": (graphene.relay.Node,)
-        if self.settings.generate_filters
-        else (),
-    }
-    meta_class = type("Meta", (), meta_attrs)
+    # Claim model type name with app_label fallback when two apps share a model name
+    claims = getattr(self, "_model_name_claims", None)
+    if isinstance(claims, dict):
+        model_label = model._meta.label_lower
+        claimed = claims.get(model.__name__)
+        if claimed is None or claimed == model_label:
+            claims[model.__name__] = model_label
+            class_name = f"{model.__name__}Type"
+        else:
+            app_prefix = model._meta.app_label.title().replace("_", "")
+            class_name = f"{app_prefix}{model.__name__}Type"
+    else:
+        class_name = f"{model.__name__}Type"
 
-    # Create the object type class
-    class_name = f"{model.__name__}Type"
     type_attrs = {
-        "Meta": meta_class,
         "__doc__": f"GraphQL type for the {model.__name__} model.",
     }
 
@@ -138,26 +336,8 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
     )
 
     def resolve_row_permissions(self, info):
-        user = getattr(info.context, "user", None)
-        schema_name = getattr(info.context, "schema_name", "default")
         try:
-            from ...extensions.metadata.extractor import ModelSchemaExtractor
-        except Exception as exc:
-            logger.debug(
-                "Row permissions resolver unavailable for %s.%s: %s",
-                model._meta.app_label,
-                model.__name__,
-                exc,
-            )
-            return {
-                "can_update": True,
-                "can_delete": True,
-                "update_reason": None,
-                "delete_reason": None,
-            }
-        try:
-            extractor = ModelSchemaExtractor(schema_name=schema_name)
-            mutations = extractor._extract_mutations(model, user, instance=self)
+            return _evaluate_row_permissions(self, model, info, schema_name)
         except Exception as exc:
             logger.warning(
                 "Failed to compute row permissions for %s.%s: %s",
@@ -166,30 +346,11 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                 exc,
             )
             return {
-                "can_update": True,
-                "can_delete": True,
-                "update_reason": None,
-                "delete_reason": None,
+                "can_update": False,
+                "can_delete": False,
+                "update_reason": "Permission check failed",
+                "delete_reason": "Permission check failed",
             }
-
-        def find_op(op: str):
-            for mutation in mutations:
-                op_name = str(
-                    mutation.get("operation") or mutation.get("mutation_type") or ""
-                ).lower()
-                if op_name == op:
-                    return mutation
-            return None
-
-        update = find_op("update")
-        delete = find_op("delete")
-
-        return {
-            "can_update": bool(update.get("allowed")) if update else False,
-            "can_delete": bool(delete.get("allowed")) if delete else False,
-            "update_reason": update.get("reason") if update else None,
-            "delete_reason": delete.get("reason") if delete else None,
-        }
 
     type_attrs["resolve_row_permissions"] = resolve_row_permissions
     # Add custom field resolvers
@@ -215,7 +376,7 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
 
         type_attrs["resolve_instance_id"] = resolve_instance_id
         type_attrs["history_changes"] = graphene.JSONString(
-            description="Liste structurÇ¸e des modifications effectuÇ¸es lors de cette rÇ¸vision"
+            description="Liste structurée des modifications effectuées lors de cette révision"
         )
 
         def resolve_history_changes(self, info):
@@ -348,14 +509,9 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
 
                     # Apply filters if provided
                     if filters:
-                        from ..filters import ModelFilterGenerator
-
-                        filter_generator = ModelFilterGenerator()
-                        filter_set_class = filter_generator.generate_filter_set(
-                            related_model
+                        queryset = _apply_related_filters(
+                            queryset, filters, related_model, info, schema_name
                         )
-                        filter_set = filter_set_class(filters, queryset=queryset)
-                        queryset = filter_set.qs
 
                     return load_related(queryset, related_model, schema_name)
 
@@ -383,6 +539,25 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
             type_attrs[f"resolve_{count_field_name}"] = make_count_resolver(
                 field_name, related_model
             )
+        elif rel_info.relationship_type in ("ForeignKey", "OneToOneField"):
+            related_model = rel_info.related_model
+            if isinstance(related_model, type) and issubclass(related_model, models.Model):
+                def make_single_resolver(fk_field_name, fk_related_model):
+                    def single_resolver(self, info):
+                        return _resolve_single_related_object(
+                            self,
+                            fk_field_name,
+                            fk_related_model,
+                            info,
+                            schema_name,
+                            getattr(type_generator_ref, "query_settings", None),
+                        )
+
+                    return single_resolver
+
+                type_attrs[f"resolve_{field_name}"] = make_single_resolver(
+                    field_name, related_model
+                )
 
     # Add custom resolvers for ALL reverse relationships to return direct model lists
     # instead of relay connections (including Django's default _set relationships)
@@ -465,47 +640,28 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                         schema_name,
                     )
 
-                # For OneToOne reverse relationships, handle DoesNotExist exceptions
+                # For OneToOne reverse relationships, enforce access, tenant, guard, and custom resolvers
                 if is_one_to_one:
-                    try:
-                        related_obj = getattr(self, accessor_name)
-                        return related_obj
-                    except related_model.DoesNotExist:
-                        return None
-                # For other relationships, return queryset with optional filtering
+                    return _resolve_single_related_object(
+                        self,
+                        accessor_name,
+                        related_model,
+                        info,
+                        schema_name,
+                        getattr(type_generator_ref, "query_settings", None),
+                    )
+                # For other relationships, return scoped queryset with optional filtering
                 related_obj = getattr(self, accessor_name)
                 queryset = related_obj.all()
                 queryset = scope_related(
                     queryset, info, related_model, operation="read"
                 )
 
-                if (
-                    relation is not None
-                    and query_optimizer.settings.enable_dataloader
-                    and not get_model_graphql_meta(related_model).has_custom_resolver("list")
-                ):
-                    loader = get_relation_dataloader(
-                        info.context,
-                        related_model,
-                        relation,
-                        getattr(self, "_state", None),
-                    )
-                    if loader:
-                        parent_id = getattr(self, "pk", None)
-                        if parent_id is None:
-                            return []
-                        return _resolve_promise(loader.load(parent_id))
-
                 # Apply filters if provided
                 if filters:
-                    from ..filters import ModelFilterGenerator
-
-                    filter_generator = ModelFilterGenerator()
-                    filter_set_class = filter_generator.generate_filter_set(
-                        related_model
+                    queryset = _apply_related_filters(
+                        queryset, filters, related_model, info, schema_name
                     )
-                    filter_set = filter_set_class(filters, queryset=queryset)
-                    queryset = filter_set.qs
 
                 return load_related(queryset, related_model, schema_name)
 
@@ -515,9 +671,16 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
         def make_count_resolver(accessor_name, is_one_to_one, related_model):
             def count_resolver(self, info):
                 if is_one_to_one:
-                    # For OneToOne, return 1 if exists, 0 if not
-                    related_obj = getattr(self, accessor_name, None)
-                    return 1 if related_obj else 0
+                    # For OneToOne, return 1 only if visible/accessible, 0 otherwise
+                    related_obj = _resolve_single_related_object(
+                        self,
+                        accessor_name,
+                        related_model,
+                        info,
+                        schema_name,
+                        getattr(type_generator_ref, "query_settings", None),
+                    )
+                    return 1 if related_obj is not None else 0
                 cached = get_cached_relation_count(self, accessor_name)
                 if cached is not None:
                     return cached
@@ -617,50 +780,16 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                 scope_related,
             ):
                 def stats_resolver(self, info, filters=None):
-                    related_obj = getattr(self, accessor_name)
-                    queryset = related_obj.all()
-                    queryset = scope_related(
-                        queryset, info, related_model, operation="read"
+                    return _resolve_relation_stats(
+                        self,
+                        info,
+                        accessor_name,
+                        related_model,
+                        numeric_field_names,
+                        scope_related,
+                        schema_name,
+                        filters=filters,
                     )
-
-                    if filters:
-                        from ..filters import ModelFilterGenerator
-
-                        filter_generator = ModelFilterGenerator()
-                        filter_set_class = filter_generator.generate_filter_set(
-                            related_model
-                        )
-                        filter_set = filter_set_class(filters, queryset=queryset)
-                        queryset = filter_set.qs
-
-                    annotations = {"total_count": Count("pk")}
-                    readable = _readable_fields(info, related_model, numeric_field_names)
-                    for numeric_field_name in readable:
-                        annotations[f"{numeric_field_name}_sum"] = Sum(numeric_field_name)
-                        annotations[f"{numeric_field_name}_avg"] = Avg(numeric_field_name)
-                        annotations[f"{numeric_field_name}_min"] = Min(numeric_field_name)
-                        annotations[f"{numeric_field_name}_max"] = Max(numeric_field_name)
-                        annotations[f"{numeric_field_name}_count"] = Count(
-                            numeric_field_name
-                        )
-                        annotations[f"{numeric_field_name}_distinct_count"] = Count(
-                            numeric_field_name, distinct=True
-                        )
-
-                    aggregate_values = queryset.aggregate(**annotations)
-                    aggregate_values["total_count"] = aggregate_values.get("total_count") or 0
-
-                    for numeric_field_name in readable:
-                        sum_key = f"{numeric_field_name}_sum"
-                        count_key = f"{numeric_field_name}_count"
-                        distinct_count_key = f"{numeric_field_name}_distinct_count"
-                        aggregate_values[sum_key] = aggregate_values.get(sum_key) or 0
-                        aggregate_values[count_key] = aggregate_values.get(count_key) or 0
-                        aggregate_values[distinct_count_key] = (
-                            aggregate_values.get(distinct_count_key) or 0
-                        )
-
-                    return aggregate_values
 
                 return stats_resolver
 
@@ -742,14 +871,9 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                 )
 
                 if filters:
-                    from ..filters import ModelFilterGenerator
-
-                    filter_generator = ModelFilterGenerator()
-                    filter_set_class = filter_generator.generate_filter_set(
-                        related_model
+                    queryset = _apply_related_filters(
+                        queryset, filters, related_model, info, schema_name
                     )
-                    filter_set = filter_set_class(filters, queryset=queryset)
-                    queryset = filter_set.qs
 
                 return load_related(queryset, related_model, schema_name)
             return resolver
@@ -765,13 +889,15 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
                     hasattr(self, "_prefetched_objects_cache")
                     and field_name in self._prefetched_objects_cache
                 ):
-                    queryset = scope_related(
+                    scoped = scope_related(
                         self._prefetched_objects_cache[field_name],
                         info,
                         related_model,
                         operation="read",
                     )
-                    return queryset.count()
+                    if isinstance(scoped, list) or getattr(scoped, "_result_cache", None) is not None:
+                        return len(scoped)
+                    return scoped.count()
 
                 related_manager = getattr(self, field_name)
                 queryset = related_manager.all()
@@ -862,43 +988,16 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
         ):
             """Build stats resolver for a GenericRelation field."""
             def stats_resolver(self, info, filters=None):
-                related_manager = getattr(self, field_name)
-                queryset = related_manager.all()
-                queryset = scope_related(
-                    queryset, info, related_model, operation="read"
+                return _resolve_relation_stats(
+                    self,
+                    info,
+                    field_name,
+                    related_model,
+                    numeric_field_names,
+                    scope_related,
+                    schema_name,
+                    filters=filters,
                 )
-
-                if filters:
-                    from ..filters import ModelFilterGenerator
-
-                    filter_generator = ModelFilterGenerator()
-                    filter_set_class = filter_generator.generate_filter_set(
-                        related_model
-                    )
-                    filter_set = filter_set_class(filters, queryset=queryset)
-                    queryset = filter_set.qs
-
-                annotations = {"total_count": Count("pk")}
-                readable = _readable_fields(info, related_model, numeric_field_names)
-                for nf_name in readable:
-                    annotations[f"{nf_name}_sum"] = Sum(nf_name)
-                    annotations[f"{nf_name}_avg"] = Avg(nf_name)
-                    annotations[f"{nf_name}_min"] = Min(nf_name)
-                    annotations[f"{nf_name}_max"] = Max(nf_name)
-                    annotations[f"{nf_name}_count"] = Count(nf_name)
-                    annotations[f"{nf_name}_distinct_count"] = Count(
-                        nf_name, distinct=True
-                    )
-
-                aggregate_values = queryset.aggregate(**annotations)
-                aggregate_values["total_count"] = aggregate_values.get("total_count") or 0
-
-                for nf_name in readable:
-                    for suffix in ("_sum", "_count", "_distinct_count"):
-                        key = f"{nf_name}{suffix}"
-                        aggregate_values[key] = aggregate_values.get(key) or 0
-
-                return aggregate_values
             return stats_resolver
 
         type_attrs[f"resolve_{stats_field_name}"] = make_gr_stats_resolver(
@@ -953,9 +1052,15 @@ def generate_object_type(self, model: type[models.Model]) -> type[DjangoObjectTy
             field_info.accepts_info,
         )
 
-    # Create the type class with Meta configuration
+    # Create the type class with merged Meta configuration
+    use_relay = bool(
+        getattr(self.query_settings, "use_relay", False)
+        or getattr(self.settings, "use_relay", False)
+    )
     meta_attrs = {
         "model": model,
+        "convert_choices_to_enum": False,
+        "interfaces": (graphene.relay.Node,) if use_relay else (),
     }
 
     # Use either fields or exclude, not both

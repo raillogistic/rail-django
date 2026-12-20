@@ -4,6 +4,7 @@ Task mutations and decorator.
 
 import inspect
 import logging
+import uuid
 from typing import Any, Callable, Optional, Union, get_args, get_origin
 
 import graphene
@@ -15,10 +16,11 @@ from graphql import GraphQLError
 from .models import TaskExecution, TaskStatus
 from .config import get_task_settings
 from .utils import (
+    _authentication_required,
+    _get_context_user,
     _resolve_schema_name,
     _snapshot_context,
     _safe_json_payload,
-    _safe_json_value,
     _update_task_execution,
 )
 from .executor import _schedule_task_execution, _call_task_callable
@@ -103,6 +105,12 @@ def task_mutation(
     max_retries: Optional[int] = None,
     queue: Optional[str] = None,
 ):
+    """
+    Turn a function into a mutation that runs it in the background.
+
+    ``max_retries`` runs the whole function again after a failure, including the work it
+    already did: set it only for a function that is safe to repeat.
+    """
     def decorator(func: Callable[..., Any]):
         signature = inspect.signature(func)
         call_mode = _resolve_call_mode(signature)
@@ -137,8 +145,16 @@ def task_mutation(
                 if not settings_obj.enabled:
                     raise GraphQLError("Task orchestration is disabled.")
 
+                user = _get_context_user(getattr(info, "context", None))
+                if _authentication_required(schema_name) and (
+                    not user or not getattr(user, "is_authenticated", False)
+                ):
+                    raise GraphQLError("Authentication required.")
+
+                track_db = bool(settings_obj.track_in_database)
                 context_payload = _snapshot_context(info, schema_name, track_progress)
                 context_payload["call_mode"] = call_mode
+                context_payload["track_in_database"] = track_db
                 if queue:
                     context_payload["queue"] = str(queue)
                 metadata = {
@@ -154,14 +170,21 @@ def task_mutation(
                 max_retries_value = max(0, int(retries or 0))
                 context_payload["max_retries"] = max_retries_value
 
-                task = TaskExecution.objects.create(
-                    name=task_name,
-                    status=TaskStatus.PENDING,
-                    progress=0,
-                    metadata=metadata,
-                    owner_id=context_payload.get("user_id"),
-                    max_retries=max_retries_value,
-                )
+                if track_db:
+                    task = TaskExecution.objects.create(
+                        name=task_name,
+                        status=TaskStatus.PENDING,
+                        progress=0,
+                        metadata=metadata,
+                        owner_id=context_payload.get("user_id"),
+                        max_retries=max_retries_value,
+                    )
+                    task_id_str = str(task.id)
+                    initial_status = task.status
+                else:
+                    task = None
+                    task_id_str = str(uuid.uuid4())
+                    initial_status = TaskStatus.PENDING
 
                 func_path = _callable_path(func)
                 payload = _safe_json_payload(kwargs)
@@ -171,7 +194,7 @@ def task_mutation(
                 def _enqueue():
                     nonlocal schedule_error
                     error = _schedule_task_execution(
-                        task_id=str(task.id),
+                        task_id=task_id_str,
                         schema_name=schema_name,
                         func=func,
                         func_path=func_path,
@@ -182,13 +205,14 @@ def task_mutation(
                     )
                     if error:
                         schedule_error = error
-                        _update_task_execution(
-                            str(task.id),
-                            schema_name=schema_name,
-                            status=TaskStatus.FAILED,
-                            error=error,
-                            completed_at=timezone.now(),
-                        )
+                        if track_db:
+                            _update_task_execution(
+                                task_id_str,
+                                schema_name=schema_name,
+                                status=TaskStatus.FAILED,
+                                error=error,
+                                completed_at=timezone.now(),
+                            )
 
                 if settings_obj.backend == "sync":
                     _enqueue()
@@ -198,17 +222,13 @@ def task_mutation(
                     except Exception:
                         _enqueue()
 
-                if settings_obj.backend == "sync":
+                if track_db and task is not None and settings_obj.backend == "sync":
                     task.refresh_from_db()
-                    normalized_result = _safe_json_value(task.result)
-                    if normalized_result is not task.result:
-                        task.result = normalized_result
-                        task.updated_at = timezone.now()
-                        task.save(update_fields=["result", "updated_at"])
+                    initial_status = task.status
 
                 return TaskMutation(
-                    task_id=str(task.id),
-                    status=task.status,
+                    task_id=task_id_str,
+                    status=initial_status,
                     task=task,
                     error=schedule_error,
                 )

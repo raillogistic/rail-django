@@ -157,19 +157,21 @@ class HealthCheckerTestCase(TestCase):
 
             self.assertIsInstance(result, list)
             self.assertEqual(result[0].status, "unhealthy")
-            self.assertIn("Database connection failed", result[0].message)
+            self.assertIn("Connection failed", result[0].message)
 
     def test_check_cache_health_success(self):
-        """Test de vérification de santé du cache (désactivé)."""
+        """Test de vérification de santé du cache via sonde roundtrip."""
         result = self.health_checker.check_cache_health()
 
         self.assertIsInstance(result, list)
-        self.assertEqual(len(result), 0)
+        self.assertEqual(len(result), 1)
+        self.assertEqual(result[0].status, "healthy")
 
     def test_check_cache_health_disabled(self):
-        """Vérifie que la vérification du cache est désactivée et sûre."""
+        """Vérifie la sonde roundtrip sûre sans télémétrie interne."""
         result = self.health_checker.check_cache_health()
-        self.assertEqual(result, [])
+        self.assertEqual(len(result), 1)
+        self.assertFalse(result[0].details.get("telemetry_available"))
 
     def test_get_system_metrics(self):
         """Test de récupération des métriques système."""
@@ -413,30 +415,19 @@ class HealthViewsTestCase(TestCase):
         """Test de l'endpoint de vérification simple - système sain."""
         with patch("rail_django.http.views.health.HealthChecker") as mock_checker:
             mock_instance = mock_checker.return_value
-            mock_instance.summarize_report.return_value = {
-                "overall_status": "healthy",
-                "healthy_components": 3,
-                "degraded_components": 0,
-                "unhealthy_components": 0,
-            }
+            mock_instance.check_readiness.return_value = MagicMock(status="healthy")
 
             response = self.client.get("/health/check/")
 
             self.assertEqual(response.status_code, 200)
             data = json.loads(response.content)
             self.assertEqual(data["status"], "healthy")
-            self.assertEqual(data["total_components"], 3)
 
     def test_health_check_endpoint_unhealthy(self):
         """Test de l'endpoint de vérification simple - système défaillant."""
         with patch("rail_django.http.views.health.HealthChecker") as mock_checker:
             mock_instance = mock_checker.return_value
-            mock_instance.summarize_report.return_value = {
-                "overall_status": "unhealthy",
-                "healthy_components": 1,
-                "degraded_components": 1,
-                "unhealthy_components": 1,
-            }
+            mock_instance.check_readiness.return_value = MagicMock(status="unhealthy")
 
             response = self.client.get("/health/check/")
 

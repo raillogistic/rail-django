@@ -7,13 +7,14 @@ functionality including role management, permission evaluation, and caching.
 
 import logging
 import uuid
-from typing import TYPE_CHECKING, Callable, Optional, Union
+from typing import TYPE_CHECKING, Any, Callable, Optional, Union
 
 from django.apps import apps as django_apps
-from django.core.cache import cache
+from django.core.cache import cache, caches
 from django.db import models
 from django.db.utils import OperationalError, ProgrammingError
 
+from ...utils.cache import shared_cache
 from rail_django.config_proxy import get_setting
 
 from .evaluation import PermissionEvaluationMixin
@@ -64,31 +65,9 @@ class RoleManager(PermissionEvaluationMixin):
         self._assignment_resolvers: dict[str, Callable[[PermissionContext], bool]] = {}
         self._context_resolver_version = 1
 
-        # Cache configuration
-        self._permission_cache_enabled = bool(
-            get_setting("security_settings.enable_permission_cache", True)
-        )
-        self._permission_cache_ttl = int(
-            get_setting("security_settings.permission_cache_ttl_seconds", 300)
-        )
+        self._setting_overrides: dict[str, Any] = {}
         self._permission_cache_prefix = "rail:rbac:perm"
         self._permission_cache_version_prefix = "rail:rbac:ver"
-
-        # Policy engine configuration
-        self._policy_engine_enabled = bool(
-            get_setting("security_settings.enable_policy_engine", True)
-        )
-
-        # Audit configuration
-        self._permission_audit_enabled = bool(
-            get_setting("security_settings.enable_permission_audit", False)
-        )
-        self._permission_audit_log_all = bool(
-            get_setting("security_settings.permission_audit_log_all", False)
-        )
-        self._permission_audit_log_denies = bool(
-            get_setting("security_settings.permission_audit_log_denies", True)
-        )
 
         # Predefined system roles
         self.system_roles: dict[str, RoleDefinition] = {
@@ -422,17 +401,30 @@ class RoleManager(PermissionEvaluationMixin):
         cache_key = f"{self._permission_cache_version_prefix}:{user_id}"
         version = cache.get(cache_key)
         if version is None:
-            version = self._new_cache_version(cache_key)
+            version = shared_cache().get(cache_key)
+            if version is None:
+                return self._new_cache_version(cache_key)
+            self._remember_version(cache_key, version)
         return version
 
     @staticmethod
-    def _new_cache_version(cache_key: str) -> str:
+    def _remember_version(cache_key: str, version: str) -> None:
+        """
+        Keep a version shared by every worker in the local cache for one second, so
+        a request with many permission checks reads the shared cache once.
+        """
+        if shared_cache() is not caches["default"]:
+            cache.set(cache_key, version, timeout=1)
+
+    @classmethod
+    def _new_cache_version(cls, cache_key: str) -> str:
         """
         Store a version never used before. A counter restarting at 1 after the key
         expired or was evicted would bring revoked decisions back.
         """
         version = uuid.uuid4().hex
-        cache.set(cache_key, version, timeout=None)
+        shared_cache().set(cache_key, version, timeout=None)
+        cls._remember_version(cache_key, version)
         return version
 
     def bump_user_cache_version(self, user_id: Optional[int]) -> None:
@@ -454,6 +446,87 @@ class RoleManager(PermissionEvaluationMixin):
             if hasattr(user, attr_name):
                 delattr(user, attr_name)
         self.bump_user_cache_version(user_id)
+
+    def _dynamic_setting(self, override_key: str, setting_path: str, default: Any) -> Any:
+        if override_key in self._setting_overrides:
+            return self._setting_overrides[override_key]
+        return get_setting(setting_path, default)
+
+    @property
+    def _permission_cache_enabled(self) -> bool:
+        return bool(
+            self._dynamic_setting(
+                "permission_cache_enabled", "security_settings.enable_permission_cache", True
+            )
+        )
+
+    @_permission_cache_enabled.setter
+    def _permission_cache_enabled(self, value: bool) -> None:
+        self._setting_overrides["permission_cache_enabled"] = bool(value)
+
+    @property
+    def _permission_cache_ttl(self) -> int:
+        return int(
+            self._dynamic_setting(
+                "permission_cache_ttl",
+                "security_settings.permission_cache_ttl_seconds",
+                300,
+            )
+        )
+
+    @_permission_cache_ttl.setter
+    def _permission_cache_ttl(self, value: int) -> None:
+        self._setting_overrides["permission_cache_ttl"] = int(value)
+
+    @property
+    def _policy_engine_enabled(self) -> bool:
+        return bool(
+            self._dynamic_setting(
+                "policy_engine_enabled", "security_settings.enable_policy_engine", True
+            )
+        )
+
+    @_policy_engine_enabled.setter
+    def _policy_engine_enabled(self, value: bool) -> None:
+        self._setting_overrides["policy_engine_enabled"] = bool(value)
+
+    @property
+    def _permission_audit_enabled(self) -> bool:
+        return bool(
+            self._dynamic_setting(
+                "permission_audit_enabled", "security_settings.enable_permission_audit", False
+            )
+        )
+
+    @_permission_audit_enabled.setter
+    def _permission_audit_enabled(self, value: bool) -> None:
+        self._setting_overrides["permission_audit_enabled"] = bool(value)
+
+    @property
+    def _permission_audit_log_all(self) -> bool:
+        return bool(
+            self._dynamic_setting(
+                "permission_audit_log_all", "security_settings.permission_audit_log_all", False
+            )
+        )
+
+    @_permission_audit_log_all.setter
+    def _permission_audit_log_all(self, value: bool) -> None:
+        self._setting_overrides["permission_audit_log_all"] = bool(value)
+
+    @property
+    def _permission_audit_log_denies(self) -> bool:
+        return bool(
+            self._dynamic_setting(
+                "permission_audit_log_denies",
+                "security_settings.permission_audit_log_denies",
+                True,
+            )
+        )
+
+    @_permission_audit_log_denies.setter
+    def _permission_audit_log_denies(self, value: bool) -> None:
+        self._setting_overrides["permission_audit_log_denies"] = bool(value)
 
     def invalidate_cache(self, user: "AbstractUser") -> None:
         """Backward-compatible alias used by project helpers."""
@@ -489,6 +562,8 @@ class RoleManager(PermissionEvaluationMixin):
             # RBAC permission cache is not safe for hybrid evaluations. Checked
             # first so no cache backend round trip is spent on an unused key.
             return None
+        if self._policy_engine_enabled and policy_manager.list_policies():
+            return None
         version = self._get_cache_version(user_id)
         policy_version = policy_manager.get_version()
         resolver_version = self._context_resolver_version
@@ -518,6 +593,10 @@ class RoleManager(PermissionEvaluationMixin):
         model_label = ""
         object_id = ""
         operation = ""
+        org_id = ""
+        dept_id = ""
+        proj_id = ""
+        tenant_id = ""
         if context is not None:
             model_class = context.model_class
             if model_class is None and context.object_instance is not None:
@@ -526,6 +605,20 @@ class RoleManager(PermissionEvaluationMixin):
                 model_label = self._normalize_model_key(model_class)
             object_id = str(context.object_id or getattr(context.object_instance, "pk", "") or "")
             operation = str(context.operation or "")
+            org_id = str(getattr(context, "organization_id", "") or "")
+            dept_id = str(getattr(context, "department_id", "") or "")
+            proj_id = str(getattr(context, "project_id", "") or "")
+            req = None
+            if isinstance(context.additional_context, dict):
+                req = context.additional_context.get(
+                    "request"
+                ) or context.additional_context.get("context")
+            tenant_val = None
+            if isinstance(context.additional_context, dict):
+                tenant_val = context.additional_context.get("tenant_id")
+            if tenant_val is None and req is not None:
+                tenant_val = getattr(req, "tenant_id", None)
+            tenant_id = str(tenant_val or "")
             is_contextual = permission.endswith("_own") or permission.endswith("_assigned")
             if is_contextual and not object_id:
                 return None
@@ -533,6 +626,7 @@ class RoleManager(PermissionEvaluationMixin):
         return (
             f"{self._permission_cache_prefix}:{user_id}:{version}:{policy_version}:"
             f"{permission}:{model_label}:{object_id}:{operation}:{resolver_version}:"
+            f"{org_id}:{dept_id}:{proj_id}:{tenant_id}:"
             f"{int(hybrid_enabled)}:{hybrid_strategy}:{abac_default_effect}:{abac_version}"
         )
 

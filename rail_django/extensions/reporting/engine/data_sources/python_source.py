@@ -15,6 +15,8 @@ import importlib
 import logging
 from typing import Any, Callable, Optional
 
+from django.conf import settings
+
 from ...types import ReportingError
 from .base import DataSourceAdapter
 
@@ -52,6 +54,13 @@ class PythonDataSourceAdapter(DataSourceAdapter):
             raise ReportingError(
                 "Source Python configuree sans callable. "
                 "Renseignez 'metadata.callable' (ex: 'myapp.reports.get_data')."
+            )
+        # A dataset is data: without this list, writing one would run any function.
+        reporting_settings = getattr(settings, "RAIL_DJANGO_REPORTING", {}) or {}
+        if self.callable_path not in reporting_settings.get("python_callables", ()):
+            raise ReportingError(
+                f"Callable non autorise: '{self.callable_path}'. Ajoutez-le a "
+                "RAIL_DJANGO_REPORTING['python_callables']."
             )
         self.callable_fn = self._resolve_callable()
 

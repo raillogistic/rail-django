@@ -62,9 +62,14 @@ COPY --from=builder /opt/venv /opt/venv
 WORKDIR /home
 
 COPY entrypoint.sh .
-RUN chmod +x entrypoint.sh \
+RUN groupadd --system appgroup \
+    && useradd --system --gid appgroup --create-home appuser \
+    && chmod +x entrypoint.sh \
     && mkdir -p /home/app
 
 COPY . /home/app/
+RUN chown -R appuser:appgroup /home/app /home/entrypoint.sh
+
+USER appuser
 
 ENTRYPOINT ["./entrypoint.sh"]

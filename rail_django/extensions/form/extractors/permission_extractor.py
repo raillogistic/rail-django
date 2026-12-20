@@ -154,7 +154,23 @@ class PermissionExtractorMixin:
                     if isinstance(state, dict):
                         guard_state = state
                 except Exception:
-                    guard_state = {"guarded": False, "allowed": True, "reason": None}
+                    guard_state = {
+                        "guarded": True,
+                        "allowed": False,
+                        "reason": "Operation guard evaluation failed",
+                    }
+
+            if guard_state.get("guarded") and not guard_state.get("allowed", False):
+                return {
+                    "allowed": False,
+                    "required_permissions": _dedupe(
+                        list(getattr(guard, "permissions", []) or [])
+                    )
+                    if guard
+                    else [],
+                    "requires_authentication": True,
+                    "reason": str(guard_state.get("reason") or "Access denied"),
+                }
 
             required_permissions: list[str] = []
             if guard:

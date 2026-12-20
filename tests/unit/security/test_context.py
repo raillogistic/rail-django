@@ -54,7 +54,8 @@ class TestGetClientIp:
             REMOTE_ADDR="203.0.113.10",
             HTTP_X_FORWARDED_FOR="1.2.3.4, 5.6.7.8",
         )
-        assert get_client_ip(request) == "1.2.3.4"
+        # The client writes the first address; the trusted proxy adds the last one.
+        assert get_client_ip(request) == "5.6.7.8"
 
     @override_settings(RAIL_DJANGO_TRUSTED_PROXIES=["203.0.113.10"])
     def test_x_real_ip(self):

@@ -14,7 +14,10 @@ from django.utils.decorators import method_decorator
 from django.views import View
 from django.views.decorators.csrf import csrf_exempt
 
+from ...generators.related_access import get_visible_queryset
+from ...utils.sanitization import keep_xlsx_text
 from ..excel.builder import OPENPYXL_AVAILABLE, render_excel
+from ..exporting.security import export_resolve_info
 
 try:
     from ..auth.decorators import jwt_optional
@@ -125,7 +128,7 @@ def _is_fk_field(field: Any) -> bool:
     )
 
 
-def _foreign_key_choices(field: models.Field) -> list[str]:
+def _foreign_key_choices(field: models.Field, request: HttpRequest | None = None) -> list[str]:
     if not _is_fk_field(field):
         return []
 
@@ -135,7 +138,17 @@ def _foreign_key_choices(field: models.Field) -> list[str]:
         return []
 
     pk_name = related_model._meta.pk.name
-    queryset = related_model._default_manager.all().order_by(pk_name)
+    base_qs = (
+        get_visible_queryset(
+            export_resolve_info(request),
+            related_model,
+            schema_name=getattr(request, "schema_name", None) or "default",
+            operation="list",
+        )
+        if request is not None
+        else related_model._default_manager.all()
+    )
+    queryset = base_qs.order_by(pk_name)
     choices: list[str] = []
     for instance in queryset[:1000]:
         raw_id = getattr(instance, pk_name, None)
@@ -150,9 +163,14 @@ def _foreign_key_choices(field: models.Field) -> list[str]:
     return choices
 
 
-def _field_validation_choices(field: models.Field) -> list[str]:
+def _field_validation_choices(
+    field: models.Field, user: Any, request: HttpRequest | None = None
+) -> list[str]:
     if _is_fk_field(field):
-        return _foreign_key_choices(field)
+        related = field.related_model._meta
+        if not user.has_perm(f"{related.app_label}.view_{related.model_name}"):
+            return []
+        return _foreign_key_choices(field, request=request)
 
     raw_choices = getattr(field, "choices", None) or ()
     if not raw_choices:
@@ -194,8 +212,10 @@ def _apply_field_validations(
     worksheet,
     model,
     columns: list[dict[str, Any]],
+    user: Any,
     start_row: int,
     end_row: int,
+    request: HttpRequest | None = None,
 ) -> None:
     if DataValidation is None or get_column_letter is None:
         return
@@ -209,7 +229,7 @@ def _apply_field_validations(
         field = model_fields.get(field_name)
         if field is None:
             continue
-        choices = _field_validation_choices(field)
+        choices = _field_validation_choices(field, user, request=request)
         if choices:
             validated_columns.append((column_index, field, choices))
 
@@ -228,7 +248,10 @@ def _apply_field_validations(
         choice_letter = get_column_letter(choice_col_index)
         choices_sheet.cell(row=1, column=choice_col_index, value=str(field.name))
         for row_index, choice in enumerate(choices, start=2):
-            choices_sheet.cell(row=row_index, column=choice_col_index, value=choice)
+            # Text, not an escaped copy: the chosen value comes back on import.
+            keep_xlsx_text(
+                choices_sheet.cell(row=row_index, column=choice_col_index, value=choice)
+            )
 
         last_choice_row = len(choices) + 1
         formula = f"'{choices_sheet_name}'!${choice_letter}$2:${choice_letter}${last_choice_row}"
@@ -249,6 +272,8 @@ def _render_xlsx_template(
     app_label: str,
     model_name: str,
     columns: list[dict[str, Any]],
+    user: Any,
+    request: HttpRequest | None = None,
 ) -> bytes:
     rows = _build_template_rows(columns, row_count=TEMPLATE_PREFILLED_ROWS)
     content = render_excel(rows)
@@ -256,21 +281,26 @@ def _render_xlsx_template(
         return content
 
     workbook = load_workbook(io.BytesIO(content))
-    worksheet = workbook.active
-    model = apps.get_model(app_label, model_name)
-    _apply_field_validations(
-        workbook=workbook,
-        worksheet=worksheet,
-        model=model,
-        columns=columns,
-        start_row=2,
-        end_row=TEMPLATE_PREFILLED_ROWS + 1,
-    )
+    try:
+        worksheet = workbook.active
+        model = apps.get_model(app_label, model_name)
+        _apply_field_validations(
+            workbook=workbook,
+            worksheet=worksheet,
+            model=model,
+            columns=columns,
+            user=user,
+            start_row=2,
+            end_row=TEMPLATE_PREFILLED_ROWS + 1,
+            request=request,
+        )
 
-    output = io.BytesIO()
-    workbook.save(output)
-    output.seek(0)
-    return output.getvalue()
+        output = io.BytesIO()
+        workbook.save(output)
+        output.seek(0)
+        return output.getvalue()
+    finally:
+        workbook.close()
 
 
 @method_decorator(csrf_exempt, name="dispatch")
@@ -295,7 +325,7 @@ class ModelImportTemplateDownloadView(View):
 
         try:
             descriptor = resolve_template_descriptor(
-                app_label=app_label, model_name=model_name
+                app_label=app_label, model_name=model_name, user=user
             )
         except LookupError:
             return JsonResponse(
@@ -326,6 +356,8 @@ class ModelImportTemplateDownloadView(View):
                 app_label=app_label,
                 model_name=model_name,
                 columns=selected_columns,
+                user=user,
+                request=request,
             )
             response = HttpResponse(
                 content,

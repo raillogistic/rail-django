@@ -4,6 +4,7 @@ Introspection handling for MultiSchemaGraphQLView.
 
 import logging
 import json
+import re
 from hashlib import sha256
 from typing import Any, Dict
 
@@ -16,6 +17,9 @@ from graphql.language.ast import FieldNode, OperationDefinitionNode
 from ..utils import _get_effective_schema_settings
 
 logger = logging.getLogger(__name__)
+
+# Not "__typename": ordinary clients such as Apollo add it to every query.
+INTROSPECTION_RE = re.compile(r"\b__(?:schema|type)\b")
 
 _INTROSPECTION_FIELDS = {"__schema", "__type", "__typename"}
 
@@ -87,7 +91,7 @@ class IntrospectionMixin:
             if enable_introspection: return True
 
         query_text = self._extract_query_text(request)
-        if "__schema" in query_text or "__type" in query_text:
+        if INTROSPECTION_RE.search(query_text):
             self._audit_introspection_attempt(request, schema_info, query_text)
             return False
         return True

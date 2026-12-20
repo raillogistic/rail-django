@@ -22,12 +22,22 @@ class NestedValidationLimits:
 def _get_nested_validation_limits(
     info: graphene.ResolveInfo, handler: NestedOperationHandler
 ) -> NestedValidationLimits:
-    settings = None
-    if hasattr(info.context, "mutation_generator"):
+    settings = getattr(handler, "mutation_settings", None)
+    if settings is None and hasattr(getattr(info, "context", None), "mutation_generator"):
         mg = info.context.mutation_generator
         # Ensure we have a real settings object, not a mock
         if hasattr(mg, "settings") and mg.settings is not None:
             settings = mg.settings
+    if settings is None:
+        from ...core.settings import MutationGeneratorSettings
+
+        schema_name = getattr(
+            handler,
+            "schema_name",
+            getattr(getattr(info, "context", None), "schema_name", "default")
+            or "default",
+        )
+        settings = MutationGeneratorSettings.from_schema(schema_name)
 
     def _get_int_or_default(obj, attr, default):
         """Safely get an integer attribute or return default."""

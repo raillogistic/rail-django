@@ -10,7 +10,7 @@ class AuditEventModel(models.Model):
 
     event_type = models.CharField(max_length=64, db_index=True)
     severity = models.CharField(max_length=32)
-    user_id = models.IntegerField(null=True, blank=True)
+    user_id = models.CharField(max_length=128, null=True, blank=True, db_index=True)
     username = models.CharField(max_length=150, null=True, blank=True)
     client_ip = models.GenericIPAddressField(null=True, blank=True)
     user_agent = models.TextField(null=True, blank=True)

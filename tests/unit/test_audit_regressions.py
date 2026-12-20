@@ -121,7 +121,7 @@ def test_private_saved_filter_id_is_inaccessible():
         is_shared=False,
     )
     pipeline = QueryFilterPipeline(
-        NS(model=Product, info=NS(context=NS(user=stranger)))
+        NS(model=Product, schema_name="default", info=NS(context=NS(user=stranger)))
     )
     assert pipeline._load_saved_filter("private_rule") is None
     assert pipeline._load_saved_filter(str(saved.pk)) is None

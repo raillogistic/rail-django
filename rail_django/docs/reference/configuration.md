@@ -71,7 +71,7 @@ RAIL_DJANGO_GRAPHQL = {
         "backend": "thread",
         "default_queue": "default",
         "result_ttl_seconds": 86400,
-        "max_retries": 3,
+        "max_retries": 0,
         "retry_backoff": True,
         "track_in_database": True,
         "emit_subscriptions": True,
@@ -324,7 +324,7 @@ RAIL_DJANGO_GRAPHQL = {
         "backend": "thread",  # thread, sync, celery, dramatiq, django_q
         "default_queue": "default",
         "result_ttl_seconds": 86400,
-        "max_retries": 3,
+        "max_retries": 0,
         "retry_backoff": True,
         "track_in_database": True,
         "emit_subscriptions": True,
@@ -463,7 +463,9 @@ JWT_AUTH_COOKIE = "jwt"
 JWT_REFRESH_COOKIE = "refresh_token"
 JWT_ROTATE_REFRESH_TOKENS = True
 JWT_REFRESH_REUSE_DETECTION = True
-JWT_REFRESH_TOKEN_CACHE = "default"
+JWT_REFRESH_TOKEN_CACHE = "default"  # defaults to RAIL_DJANGO_SHARED_CACHE
+JWT_REFRESH_GRACE_SECONDS = 30
+RAIL_DJANGO_SHARED_CACHE = "default"  # cache shared by every web worker
 JWT_COOKIE_SECURE = True
 JWT_COOKIE_SAMESITE = "Lax"
 JWT_COOKIE_DOMAIN = None

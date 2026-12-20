@@ -5,7 +5,7 @@ and schema registration.
 
 import logging
 from functools import wraps
-from typing import Any, Callable, Optional
+from typing import Any, Callable, Optional, Union
 
 import graphene
 
@@ -241,6 +241,9 @@ def action_form(
     returns: Optional[str] = None,
     on_finish: Optional[str] = None,
     permissions: Optional[list[str]] = None,
+    roles: Optional[list[str]] = None,
+    access_resolver: Optional[Union[str, Callable]] = None,
+    match: str = "all",
 ):
     """
     Decorator to expose a **form-based** model method as a GraphQL mutation.
@@ -282,6 +285,9 @@ def action_form(
             wrapper,
             normalize_mutation_access(
                 permissions=permissions,
+                roles=roles,
+                resolver=access_resolver,
+                match=match,
                 existing=existing_access,
             ),
         )
@@ -458,6 +464,9 @@ def register_schema(
             "settings": settings or {},
             "auto_discovery": auto_discovery,
             "enabled": enabled,
+            "schema_class": schema_class_or_function
+            if isinstance(schema_class_or_function, type)
+            else None,
         }
 
         # Handle both class and function decoration
@@ -506,9 +515,12 @@ def _register_schema_with_registry(
         schema_registry.register_schema(
             name=registration_data["name"],
             description=registration_data["description"],
+            version=registration_data.get("version", "1.0.0"),
             apps=registration_data["apps"],
             models=registration_data["models"],
             settings=registration_data["settings"],
+            schema_class=registration_data.get("schema_class"),
+            auto_discover=registration_data.get("auto_discovery", True),
             enabled=registration_data["enabled"],
         )
 

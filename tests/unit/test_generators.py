@@ -469,7 +469,7 @@ class TestReverseRelationCountFields(TestCase):
 
         product_type = self.type_generator.generate_object_type(Product)
         resolver = getattr(product_type, "resolve_order_items_stats")
-        info = Mock()
+        info = Mock(field_nodes=[])  # no selection: all stats are computed
         info.context = Mock(user=User(is_superuser=True))
 
         stats = resolver(product, info)

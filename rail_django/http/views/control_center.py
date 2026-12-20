@@ -229,6 +229,8 @@ def _create_postgresql_backup_file() -> Path:
 
 
 def _list_media_top_level_entries() -> tuple[list[dict[str, Any]], dict[str, Path]]:
+    from django.core.cache import cache
+
     media_root = _resolve_media_root()
     if not media_root.exists() or not media_root.is_dir():
         return [], {}
@@ -245,12 +247,9 @@ def _list_media_top_level_entries() -> tuple[list[dict[str, Any]], dict[str, Pat
             except OSError:
                 size_bytes = 0
         else:
-            try:
-                size_bytes = _calculate_uncompressed_size(
-                    [candidate], media_root, _media_export_max_uncompressed_bytes()
-                )[0]
-            except Exception:
-                size_bytes = 0
+            cache_key = f"rail_django:control_center:media_dir_size:{entry_id}"
+            cached_size = cache.get(cache_key)
+            size_bytes = cached_size if isinstance(cached_size, int) else 0
         entries.append(
             {
                 "id": entry_id,
@@ -1866,11 +1865,12 @@ class ControlCenterPageView(SuperuserRequiredViewMixin, TemplateView):
         context["active_section"] = section_key
         context["section_meta"] = SECTION_META[section_key]
         context["payload"] = payload
+        # "<" escaped: a "</script>" in logged data would end the script block.
         context["payload_json"] = json.dumps(
             payload,
             cls=DjangoJSONEncoder,
             ensure_ascii=True,
-        )
+        ).replace("<", "\\u003c")
         context["api_endpoint"] = reverse(
             "control_center_api",
             kwargs={"section_key": section_key},

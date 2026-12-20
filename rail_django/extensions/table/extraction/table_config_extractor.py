@@ -11,11 +11,12 @@ def extract_table_config(
     visible_fields: list[str] | None = None,
     editable_fields: set[str] | None = None,
 ) -> dict:
+    has_visible_filter = visible_fields is not None
     allowed = set(visible_fields or [])
     editable = set(editable_fields or set())
     columns = []
     for field in model_cls._meta.fields:
-        if allowed and field.name not in allowed:
+        if has_visible_filter and field.name not in allowed:
             continue
         columns.append(
             {
@@ -37,7 +38,7 @@ def extract_table_config(
         "quickSearchFields": [
             f.name
             for f in model_cls._meta.fields
-            if (not allowed or f.name in allowed)
+            if (not has_visible_filter or f.name in allowed)
             and f.get_internal_type() in {"CharField", "TextField"}
         ],
         "pagination": {"defaultPageSize": DEFAULT_TABLE_PAGE_SIZE},

@@ -29,6 +29,8 @@ class SchemaSettings:
     enable_pagination: bool = True
     auto_camelcase: bool = True
     disable_security_mutations: bool = False
+    # Lets anyone create an account through the `register` mutation.
+    enable_registration: bool = False
     enable_extension_mutations: bool = True
     show_metadata: bool = True
     show_form: bool = True

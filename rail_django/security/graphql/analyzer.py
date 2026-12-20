@@ -15,6 +15,7 @@ from graphql import (
     GraphQLSchema,
     InlineFragmentNode,
     OperationDefinitionNode,
+    VariableNode,
 )
 
 from .config import SecurityConfig, SecurityThreatLevel
@@ -36,6 +37,7 @@ class QueryAnalysisResult:
     threat_level: SecurityThreatLevel
     warnings: list[str]
     blocked_reasons: list[str]
+    alias_count: int = 0
 
 
 class GraphQLSecurityAnalyzer:
@@ -105,13 +107,26 @@ class GraphQLSecurityAnalyzer:
             if isinstance(definition, FragmentDefinitionNode)
         }
 
+        memo: dict[tuple[str, int, str], tuple[int, int, int, int, bool, bool]] = {}
+        variables_map = variables or {}
+
         for definition in document.definitions:
             if isinstance(definition, OperationDefinitionNode):
                 result.operation_count += 1
 
                 # Analyser le type d'opération
-                if definition.operation.value == 'mutation':
+                op_type_value = definition.operation.value
+                if op_type_value == 'mutation':
                     result.has_mutations = True
+
+                root_type = None
+                if schema is not None:
+                    if op_type_value == 'query':
+                        root_type = schema.query_type
+                    elif op_type_value == 'mutation':
+                        root_type = schema.mutation_type
+                    elif op_type_value == 'subscription':
+                        root_type = schema.subscription_type
 
                 # Analyser la sélection
                 self._analyze_selection_set(
@@ -119,8 +134,11 @@ class GraphQLSecurityAnalyzer:
                     schema,
                     result,
                     depth=1,
-                    parent_type=schema.query_type if definition.operation.value == 'query' else schema.mutation_type,
+                    parent_type=root_type,
                     fragments=fragments,
+                    variables=variables_map,
+                    visited_fragments=frozenset(),
+                    memo=memo,
                 )
 
         if not result.has_introspection:
@@ -137,42 +155,42 @@ class GraphQLSecurityAnalyzer:
 
         return result
 
-    def _analyze_selection_set(self, selection_set, schema: GraphQLSchema,
-                               result: QueryAnalysisResult, depth: int,
-                               parent_type=None, fragments: Optional[dict[str, Any]] = None):
+    def _analyze_selection_set(
+        self,
+        selection_set,
+        schema: Optional[GraphQLSchema],
+        result: QueryAnalysisResult,
+        depth: int,
+        parent_type=None,
+        fragments: Optional[dict[str, Any]] = None,
+        variables: Optional[dict[str, Any]] = None,
+        visited_fragments: frozenset[str] = frozenset(),
+        memo: Optional[dict[tuple[str, int, str], tuple[int, int, int, int, bool, bool]]] = None,
+    ):
         """
-        Analyse un ensemble de sélections GraphQL.
-
-        Args:
-            selection_set: Ensemble de sélections à analyser
-            schema: Schéma GraphQL
-            result: Résultat de l'analyse à mettre à jour
-            depth: Profondeur actuelle
-            parent_type: Type parent
+        Analyse un ensemble de sélections GraphQL avec détection de cycles et mémoïsation.
         """
         if not selection_set or not selection_set.selections:
             return
 
-        # Mettre à jour la profondeur maximale
         result.depth = max(result.depth, depth)
 
         for selection in selection_set.selections:
             if isinstance(selection, FieldNode):
                 result.field_count += 1
+                if getattr(selection, "alias", None) is not None:
+                    result.alias_count += 1
 
-                # Vérifier l'introspection
                 if selection.name.value in ['__schema', '__type']:
                     result.has_introspection = True
                 elif depth == 1:
                     result.introspection_only = False
 
-                # Calculer la complexité du champ
                 field_complexity = self._calculate_field_complexity(
-                    selection, parent_type, depth
+                    selection, parent_type, depth, variables=variables
                 )
                 result.complexity += field_complexity
 
-                # Analyser les sous-sélections
                 if selection.selection_set:
                     field_type = self._get_field_type(selection, parent_type, schema)
                     self._analyze_selection_set(
@@ -182,6 +200,9 @@ class GraphQLSecurityAnalyzer:
                         depth + 1,
                         field_type,
                         fragments,
+                        variables=variables,
+                        visited_fragments=visited_fragments,
+                        memo=memo,
                     )
 
             elif isinstance(selection, InlineFragmentNode):
@@ -192,32 +213,94 @@ class GraphQLSecurityAnalyzer:
                     depth,
                     parent_type,
                     fragments,
+                    variables=variables,
+                    visited_fragments=visited_fragments,
+                    memo=memo,
                 )
 
             elif isinstance(selection, FragmentSpreadNode):
-                if fragments:
-                    fragment = fragments.get(selection.name.value)
-                    if fragment:
-                        self._analyze_selection_set(
-                            fragment.selection_set,
-                            schema,
-                            result,
-                            depth,
-                            parent_type,
-                            fragments,
-                        )
+                frag_name = selection.name.value
+                if frag_name in visited_fragments:
+                    msg = f"Cycle de fragment détecté: {frag_name}"
+                    if msg not in result.blocked_reasons:
+                        result.blocked_reasons.append(msg)
+                    continue
+                if not fragments:
+                    continue
+                fragment = fragments.get(frag_name)
+                if not fragment:
+                    continue
 
-    def _calculate_field_complexity(self, field: FieldNode, parent_type, depth: int) -> int:
+                parent_name = str(getattr(parent_type, "name", None) or "")
+                cache_key = (frag_name, depth, parent_name)
+                if memo is not None and cache_key in memo:
+                    cached_max_depth, c_comp, c_fields, c_aliases, c_intro, c_non_intro = memo[cache_key]
+                    result.depth = max(result.depth, cached_max_depth)
+                    result.complexity += c_comp
+                    result.field_count += c_fields
+                    result.alias_count += c_aliases
+                    if c_intro:
+                        result.has_introspection = True
+                    if c_non_intro:
+                        result.introspection_only = False
+                    continue
+
+                sub_res = QueryAnalysisResult(
+                    complexity=0,
+                    depth=depth,
+                    field_count=0,
+                    operation_count=0,
+                    has_introspection=False,
+                    introspection_only=True,
+                    has_mutations=False,
+                    execution_time_estimate=0.0,
+                    threat_level=SecurityThreatLevel.LOW,
+                    warnings=[],
+                    blocked_reasons=[],
+                    alias_count=0,
+                )
+                self._analyze_selection_set(
+                    fragment.selection_set,
+                    schema,
+                    sub_res,
+                    depth,
+                    parent_type,
+                    fragments,
+                    variables=variables,
+                    visited_fragments=visited_fragments | {frag_name},
+                    memo=memo,
+                )
+                if sub_res.blocked_reasons:
+                    for reason in sub_res.blocked_reasons:
+                        if reason not in result.blocked_reasons:
+                            result.blocked_reasons.append(reason)
+                elif memo is not None:
+                    memo[cache_key] = (
+                        sub_res.depth,
+                        sub_res.complexity,
+                        sub_res.field_count,
+                        sub_res.alias_count,
+                        sub_res.has_introspection,
+                        not sub_res.introspection_only,
+                    )
+                result.depth = max(result.depth, sub_res.depth)
+                result.complexity += sub_res.complexity
+                result.field_count += sub_res.field_count
+                result.alias_count += sub_res.alias_count
+                if sub_res.has_introspection:
+                    result.has_introspection = True
+                if not sub_res.introspection_only:
+                    result.introspection_only = False
+
+    def _calculate_field_complexity(
+        self,
+        field: FieldNode,
+        parent_type,
+        depth: int,
+        variables: Optional[dict[str, Any]] = None,
+    ) -> int:
         """
         Calcule la complexité d'un champ.
-
-        Args:
-            field: Nœud de champ GraphQL
-            parent_type: Type parent
-            depth: Profondeur du champ
-
-        Returns:
-            Complexité calculée du champ
         """
         base_complexity = 1
         field_name = field.name.value
@@ -236,12 +319,23 @@ class GraphQLSecurityAnalyzer:
         # Champs de liste
         if field.arguments:
             for arg in field.arguments:
-                if arg.name.value in ['first', 'last', 'limit']:
-                    # Augmenter la complexité basée sur la taille de la liste
-                    try:
-                        limit_value = int(arg.value.value)
-                        multiplier *= min(limit_value / 10, 10)  # Cap à 10x
-                    except (ValueError, AttributeError):
+                if arg.name.value in ['first', 'last', 'limit', 'perPage', 'per_page']:
+                    limit_value = None
+                    if isinstance(arg.value, VariableNode):
+                        var_name = arg.value.name.value
+                        if variables and var_name in variables:
+                            try:
+                                limit_value = int(variables[var_name])
+                            except (TypeError, ValueError):
+                                limit_value = None
+                    else:
+                        try:
+                            limit_value = int(arg.value.value)
+                        except (TypeError, ValueError, AttributeError):
+                            limit_value = None
+                    if limit_value is not None and limit_value > 0:
+                        multiplier *= min(max(limit_value / 10, 1.0), 10.0)
+                    else:
                         multiplier *= 2.0
 
         # Pénalité de profondeur
@@ -344,23 +438,29 @@ class GraphQLSecurityAnalyzer:
                     f"Complexité de requête élevée: {result.complexity}"
                 )
     
-        # Vérifier la profondeur
-        if self.config.enable_depth_limiting and not (
-            result.introspection_only and self.config.enable_introspection
-        ):
-            if result.depth > self.config.max_query_depth:
+        # Vérifier la profondeur. La requête d'introspection standard (codegen, GraphiQL)
+        # descend à 15 niveaux quelle que soit la limite de l'application.
+        if self.config.enable_depth_limiting:
+            max_depth = self.config.max_query_depth
+            if result.introspection_only and self.config.enable_introspection:
+                max_depth = max(max_depth, 15)
+            if result.depth > max_depth:
                 result.blocked_reasons.append(
-                    f"Profondeur de requête trop élevée: {result.depth} > {self.config.max_query_depth}"
+                    f"Profondeur de requête trop élevée: {result.depth} > {max_depth}"
                 )
-            elif result.depth > self.config.max_query_depth * 0.8:
+            elif result.depth > max_depth * 0.8:
                 result.warnings.append(
                     f"Profondeur de requête élevée: {result.depth}"
                 )
-    
-        # Vérifier le nombre de champs
+
+        # Vérifier le nombre de champs et d'alias
         if result.field_count > self.config.max_field_count:
             result.blocked_reasons.append(
                 f"Trop de champs demandés: {result.field_count} > {self.config.max_field_count}"
+            )
+        if result.alias_count > self.config.max_aliases:
+            result.blocked_reasons.append(
+                f"Trop d'alias demandés: {result.alias_count} > {self.config.max_aliases}"
             )
 
         # Vérifier l'introspection

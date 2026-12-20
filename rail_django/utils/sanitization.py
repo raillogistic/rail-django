@@ -13,6 +13,39 @@ from typing import Any, Dict
 # Characters allowed in filenames
 FILENAME_SAFE_PATTERN = re.compile(r"[^\w\s\-_\.]")
 FILENAME_BASIC_PATTERN = re.compile(r"[^A-Za-z0-9._-]+")
+SPREADSHEET_FORMULA_PREFIXES = ("=", "+", "-", "@")
+SPREADSHEET_CONTROL_PREFIXES = ("\t", "\r", "\n")
+
+
+def sanitize_spreadsheet_value(
+    value: Any,
+    *,
+    escape_prefix: str = "'",
+    strategy: str = "prefix",
+) -> Any:
+    """Neutralize spreadsheet formula injection in string cell/header values."""
+    if not isinstance(value, str) or not value:
+        return value
+    stripped = value.lstrip()
+    is_dangerous = value[0] in SPREADSHEET_CONTROL_PREFIXES or (
+        bool(stripped) and stripped[0] in SPREADSHEET_FORMULA_PREFIXES
+    )
+    if not is_dangerous:
+        return value
+    if str(strategy or "prefix").lower() == "tab":
+        return f"\t{value}"
+    return f"{escape_prefix}{value}"
+
+
+def keep_xlsx_text(cell: Any) -> Any:
+    """Store a cell value starting with '=' as text: Excel shows it and never runs it.
+
+    openpyxl only turns strings starting with '=' into formulas, so this protects an
+    xlsx file without the visible apostrophe that CSV files need.
+    """
+    if getattr(cell, "data_type", None) == "f":
+        cell.data_type = "s"
+    return cell
 
 
 def sanitize_filename(filename: str) -> str:

@@ -26,6 +26,7 @@ def test_me_uses_project_user_type_with_auth_fields():
     permission = Permission.objects.get(codename="add_user")
     group.permissions.add(permission)
     user.groups.add(group)
+    user.user_permissions.add(Permission.objects.get(codename="view_profile"))
 
     client = RailGraphQLTestClient(harness.schema, schema_name=schema_name, user=user)
     result = client.execute(

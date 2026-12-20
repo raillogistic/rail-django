@@ -101,6 +101,7 @@ class FieldPermissionManager:
                     else None
                 ),
                 operation=context.operation_type,
+                additional_context=context.request_context,
             )
             return bool(role_manager.has_permission(user, perm_name, permission_context))
         except Exception:
@@ -399,7 +400,7 @@ class FieldPermissionManager:
         if cache is None:
             return self._resolve_field_visibility(context)
         model_class = context.instance.__class__ if context.instance is not None else context.model_class
-        key = (model_class, context.field_name)
+        key = (model_class, context.field_name, context.operation_type)
         if key not in cache:
             cache[key] = self._resolve_field_visibility(context)
         return cache[key]
@@ -599,11 +600,30 @@ class FieldPermissionManager:
     def apply_field_filtering(
         self, queryset: models.QuerySet, user: "AbstractUser"
     ) -> models.QuerySet:
-        """Apply field filtering to a QuerySet."""
+        """Apply field filtering to a QuerySet by deferring HIDDEN scalar fields."""
         if not user or not user.is_authenticated:
             return queryset.none()
         if user.is_superuser:
             return queryset
+        model_class = getattr(queryset, "model", None)
+        if model_class is None:
+            return queryset
+        pk_name = getattr(model_class._meta.pk, "name", "id")
+        hidden_fields: list[str] = []
+        for field in model_class._meta.concrete_fields:
+            if field.name == pk_name or getattr(field, "is_relation", False):
+                continue
+            context = FieldContext(
+                user=user,
+                field_name=field.name,
+                operation_type="read",
+                model_class=model_class,
+            )
+            visibility, _ = self.get_field_visibility(context)
+            if visibility == FieldVisibility.HIDDEN:
+                hidden_fields.append(field.name)
+        if hidden_fields:
+            return queryset.defer(*hidden_fields)
         return queryset
 
 

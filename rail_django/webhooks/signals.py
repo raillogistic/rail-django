@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import copy
 import logging
 from typing import Iterable, Optional
 
 from django.db import transaction
 from django.db.models.signals import post_delete, post_save
 
+from .config import get_webhook_settings, webhooks_enabled
 from .dispatcher import dispatch_model_event
 
 logger = logging.getLogger(__name__)
@@ -47,6 +49,13 @@ def _handle_post_delete(sender, instance, **kwargs) -> None:
 
 
 def _schedule_dispatch(instance, event: str, update_fields: Optional[Iterable[str]]) -> None:
+    webhook_settings = get_webhook_settings()
+    if not webhooks_enabled(webhook_settings):
+        return
+    # Sent after the commit: by then a deleted instance has lost its id and an
+    # updated one may hold later changes.
+    instance = copy.copy(instance)
+
     def _dispatch() -> None:
         try:
             dispatch_model_event(instance, event, update_fields=update_fields)

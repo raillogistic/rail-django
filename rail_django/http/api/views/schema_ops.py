@@ -2,6 +2,7 @@
 Schema export, history and diff views.
 """
 
+from django.conf import settings
 from django.http import HttpRequest, JsonResponse
 from .base import BaseAPIView
 from rail_django.core.registry import schema_registry
@@ -42,7 +43,9 @@ class SchemaExportAPIView(BaseAPIView):
                 schema_json = introspection.to_dict()
                 schema_sdl = print_schema(graphql_schema)
                 schema_hash = hashlib.sha256(schema_sdl.encode("utf-8")).hexdigest()
-            except Exception as exc: return self.error_response(f"Schema export failed: {exc}", status=500)
+            except Exception as exc:
+                msg = f"Schema export failed: {exc}" if getattr(settings, "DEBUG", False) else "Schema export failed"
+                return self.error_response(msg, status=500)
 
         if export_format == "sdl":
             return self.json_response({"schema_name": schema_name, "version": version or schema_info.version, "schema_hash": schema_hash, "sdl": schema_sdl})
@@ -52,7 +55,9 @@ class SchemaExportAPIView(BaseAPIView):
                 from rail_django.introspection import SchemaIntrospection
                 markdown = DocumentationGenerator().generate_markdown_documentation(SchemaIntrospection.from_dict(schema_json))
                 return self.json_response({"schema_name": schema_name, "version": version or schema_info.version, "schema_hash": schema_hash, "markdown": markdown})
-            except Exception as exc: return self.error_response(f"Markdown export failed: {exc}", status=500)
+            except Exception as exc:
+                msg = f"Markdown export failed: {exc}" if getattr(settings, "DEBUG", False) else "Markdown export failed"
+                return self.error_response(msg, status=500)
 
         return self.json_response({"schema_name": schema_name, "version": version or schema_info.version, "schema_hash": schema_hash, "schema": schema_json})
 
@@ -67,7 +72,10 @@ class SchemaHistoryAPIView(BaseAPIView):
         if admin_check: return admin_check
         if not get_setting("schema_registry.enable_schema_snapshots", False, schema_name):
             return self.error_response("Schema snapshots disabled", status=403)
-        limit = int(request.GET.get("limit", 10))
+        try:
+            limit = max(1, min(int(request.GET.get("limit", 10)), 500))
+        except (TypeError, ValueError):
+            return self.error_response("Invalid limit parameter", status=400)
         snapshots = list_schema_snapshots(schema_name, limit=limit)
         history = [{"schema_name": s.schema_name, "version": s.version, "schema_hash": s.schema_hash, "created_at": s.created_at.isoformat() if s.created_at else None} for s in snapshots]
         return self.json_response({"history": history, "count": len(history)})

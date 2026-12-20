@@ -119,11 +119,13 @@ def evaluate_excel_template_access(
                 status_code=403,
             )
 
-    if permission_manager and OperationType and template_def.model:
+    # Without a rule of its own, a template follows the rule for reading the record.
+    has_own_rule = bool(required_permissions or required_roles or template_def.guard)
+    if permission_manager and template_def.model and not has_own_rule:
         try:
             model_label = template_def.model._meta.label_lower
             permission_state = permission_manager.check_operation_permission(
-                user, model_label, OperationType.READ
+                user, model_label, OperationType.READ, obj=instance
             )
         except Exception as exc:  # pragma: no cover
             logger.warning(

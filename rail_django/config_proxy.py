@@ -5,6 +5,7 @@ This module provides a settings proxy that handles hierarchical configuration
 resolution from schema-specific, Django global, and library default settings.
 """
 
+import threading
 from typing import Any, Dict, Optional
 
 from django.conf import settings
@@ -22,8 +23,31 @@ _RUNTIME_SCHEMA_SETTINGS: dict[str, Any] = {}
 # and each resolver walked the settings dicts again. Cleared by clear_cache(),
 # set(), configure_schema_settings() and Django's setting_changed signal.
 _SETTINGS_CACHE: dict[tuple[Optional[str], str], Any] = {}
+_SETTINGS_LOCK = threading.RLock()
 _UNCACHED = object()
 _MISSING = object()
+
+
+def _clone_setting_value(value: Any) -> Any:
+    """Return a defensive copy of mutable container setting values."""
+    if isinstance(value, dict):
+        return {k: _clone_setting_value(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_clone_setting_value(v) for v in value]
+    if isinstance(value, set):
+        return {_clone_setting_value(v) for v in value}
+    return value
+
+
+def _deep_merge_dicts(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
+    """Deep-merge setting dictionaries while preserving explicit None overrides."""
+    merged = _clone_setting_value(base)
+    for k, v in override.items():
+        if isinstance(merged.get(k), dict) and isinstance(v, dict):
+            merged[k] = _deep_merge_dicts(merged[k], v)
+        else:
+            merged[k] = _clone_setting_value(v)
+    return merged
 
 
 class SettingsProxy:
@@ -59,31 +83,61 @@ class SettingsProxy:
             The setting value from the highest priority source
         """
         cache_key = (self.schema_name, key)
-        cached = self._cache.get(cache_key, _UNCACHED)
-        if cached is not _UNCACHED:
-            return default if cached is _MISSING else cached
+        with _SETTINGS_LOCK:
+            cached = self._cache.get(cache_key, _UNCACHED)
+            if cached is not _UNCACHED:
+                return default if cached is _MISSING else _clone_setting_value(cached)
 
-        # Try schema-specific settings first
-        schema_value = self._get_schema_setting(key)
-        if schema_value is not None:
-            self._cache[cache_key] = schema_value
-            return schema_value
+            tier_values = self._resolve_tier_values(key)
+            non_missing = [val for val in tier_values if val is not _MISSING]
+            if not non_missing:
+                # Remember the miss, not this caller's default: callers differ on defaults.
+                self._cache[cache_key] = _MISSING
+                return default
 
-        # Try Django global settings
-        django_value = self._get_django_setting(key)
-        if django_value is not None:
-            self._cache[cache_key] = django_value
-            return django_value
+            highest_value = non_missing[-1]
+            if isinstance(highest_value, dict):
+                merged: Optional[dict[str, Any]] = None
+                for val in non_missing:
+                    if isinstance(val, dict):
+                        merged = (
+                            _clone_setting_value(val)
+                            if merged is None
+                            else _deep_merge_dicts(merged, val)
+                        )
+                    else:
+                        merged = None
+                resolved = merged if merged is not None else _clone_setting_value(highest_value)
+            else:
+                resolved = _clone_setting_value(highest_value)
 
-        # Try library defaults
-        library_value = self._get_library_default(key)
-        if library_value is not None:
-            self._cache[cache_key] = library_value
-            return library_value
+            self._cache[cache_key] = resolved
+            return _clone_setting_value(resolved)
 
-        # Remember the miss, not this caller's default: callers differ on defaults.
-        self._cache[cache_key] = _MISSING
-        return default
+    def _resolve_tier_values(self, key: str) -> list[Any]:
+        """Resolve setting values from lowest to highest priority tier."""
+        tiers: list[Any] = [
+            self._get_nested_value_or_missing(LIBRARY_DEFAULTS, key),
+            self._get_nested_value_or_missing(
+                getattr(settings, "RAIL_DJANGO_GRAPHQL", {}), key
+            ),
+        ]
+        if self.schema_name:
+            schema_settings = getattr(settings, "RAIL_DJANGO_GRAPHQL_SCHEMAS", {})
+            if isinstance(schema_settings, dict) and self.schema_name in schema_settings:
+                tiers.append(
+                    self._get_nested_value_or_missing(
+                        schema_settings[self.schema_name], key
+                    )
+                )
+            else:
+                tiers.append(_MISSING)
+            runtime_settings = _RUNTIME_SCHEMA_SETTINGS.get(self.schema_name)
+            if runtime_settings is not None:
+                tiers.append(self._get_nested_value_or_missing(runtime_settings, key))
+            else:
+                tiers.append(_MISSING)
+        return tiers
 
     def _get_schema_setting(self, key: str) -> Any:
         """
@@ -100,17 +154,17 @@ class SettingsProxy:
 
         # Check runtime settings first
         runtime_settings = _RUNTIME_SCHEMA_SETTINGS.get(self.schema_name)
-        if runtime_settings:
-            val = self._get_nested_value(runtime_settings, key)
-            if val is not None:
-                return val
+        if runtime_settings is not None:
+            val = self._get_nested_value_or_missing(runtime_settings, key)
+            if val is not _MISSING:
+                return _clone_setting_value(val)
 
         schema_settings = getattr(settings, "RAIL_DJANGO_GRAPHQL_SCHEMAS", {})
-        # print(f"DEBUG: _get_schema_setting key={key} schema={self.schema_name} available={list(schema_settings.keys())}")
-        if self.schema_name not in schema_settings:
+        if not isinstance(schema_settings, dict) or self.schema_name not in schema_settings:
             return None
 
-        return self._get_nested_value(schema_settings[self.schema_name], key)
+        val = self._get_nested_value_or_missing(schema_settings[self.schema_name], key)
+        return None if val is _MISSING else _clone_setting_value(val)
 
     def _get_django_setting(self, key: str) -> Any:
         """
@@ -123,7 +177,8 @@ class SettingsProxy:
             The setting value or None if not found
         """
         django_settings = getattr(settings, "RAIL_DJANGO_GRAPHQL", {})
-        return self._get_nested_value(django_settings, key)
+        val = self._get_nested_value_or_missing(django_settings, key)
+        return None if val is _MISSING else _clone_setting_value(val)
 
     def _get_library_default(self, key: str) -> Any:
         """
@@ -135,7 +190,22 @@ class SettingsProxy:
         Returns:
             The setting value or None if not found
         """
-        return self._get_nested_value(LIBRARY_DEFAULTS, key)
+        val = self._get_nested_value_or_missing(LIBRARY_DEFAULTS, key)
+        return None if val is _MISSING else _clone_setting_value(val)
+
+    def _get_nested_value_or_missing(self, data: Any, key: str) -> Any:
+        if not isinstance(data, dict):
+            return _MISSING
+
+        keys = key.split(".")
+        current: Any = data
+
+        for k in keys:
+            if not isinstance(current, dict) or k not in current:
+                return _MISSING
+            current = current[k]
+
+        return current
 
     def _get_nested_value(self, data: dict[str, Any], key: str) -> Any:
         """
@@ -148,18 +218,8 @@ class SettingsProxy:
         Returns:
             The value or None if not found
         """
-        if not isinstance(data, dict):
-            return None
-
-        keys = key.split(".")
-        current = data
-
-        for k in keys:
-            if not isinstance(current, dict) or k not in current:
-                return None
-            current = current[k]
-
-        return current
+        val = self._get_nested_value_or_missing(data, key)
+        return None if val is _MISSING else val
 
     def set(self, key: str, value: Any) -> None:
         """
@@ -170,13 +230,14 @@ class SettingsProxy:
             value: Value to set
         """
         # A global value also feeds every schema that does not override it.
-        self._cache.clear()
+        with _SETTINGS_LOCK:
+            self._cache.clear()
 
-        # Set in Django settings (runtime only)
-        if not hasattr(settings, "RAIL_DJANGO_GRAPHQL"):
-            settings.RAIL_DJANGO_GRAPHQL = {}
+            # Set in Django settings (runtime only)
+            if not hasattr(settings, "RAIL_DJANGO_GRAPHQL"):
+                settings.RAIL_DJANGO_GRAPHQL = {}
 
-        self._set_nested_value(settings.RAIL_DJANGO_GRAPHQL, key, value)
+            self._set_nested_value(settings.RAIL_DJANGO_GRAPHQL, key, value)
 
     def _set_nested_value(self, data: dict[str, Any], key: str, value: Any) -> None:
         """
@@ -203,7 +264,8 @@ class SettingsProxy:
         """
         Clear the settings cache.
         """
-        self._cache.clear()
+        with _SETTINGS_LOCK:
+            self._cache.clear()
 
     def validate(self) -> dict[str, Any]:
         """
@@ -289,11 +351,12 @@ def configure_schema_settings(
         **overrides: Setting key-value pairs to override for this schema
     """
     # Use runtime settings instead of modifying Django settings directly
-    if clear_existing or schema_name not in _RUNTIME_SCHEMA_SETTINGS:
-        _RUNTIME_SCHEMA_SETTINGS[schema_name] = {}
+    with _SETTINGS_LOCK:
+        if clear_existing or schema_name not in _RUNTIME_SCHEMA_SETTINGS:
+            _RUNTIME_SCHEMA_SETTINGS[schema_name] = {}
 
-    _RUNTIME_SCHEMA_SETTINGS[schema_name].update(overrides)
-    _SETTINGS_CACHE.clear()
+        _RUNTIME_SCHEMA_SETTINGS[schema_name].update(overrides)
+        _SETTINGS_CACHE.clear()
 
 
 def clear_runtime_settings(schema_name: Optional[str] = None) -> None:
@@ -304,13 +367,14 @@ def clear_runtime_settings(schema_name: Optional[str] = None) -> None:
         schema_name: If provided, only clear settings for this schema.
                     If None, clear all runtime settings.
     """
-    if schema_name:
-        _RUNTIME_SCHEMA_SETTINGS.pop(schema_name, None)
-    else:
-        _RUNTIME_SCHEMA_SETTINGS.clear()
+    with _SETTINGS_LOCK:
+        if schema_name:
+            _RUNTIME_SCHEMA_SETTINGS.pop(schema_name, None)
+        else:
+            _RUNTIME_SCHEMA_SETTINGS.clear()
 
-    # Also clear the settings proxy cache
-    settings_proxy.clear_cache()
+        # Also clear the settings proxy cache
+        _SETTINGS_CACHE.clear()
 
 
 def get_settings_for_schema(schema_name: str) -> SettingsProxy:
@@ -434,7 +498,8 @@ def get_core_schema_settings(schema_name: Optional[str] = None) -> dict[str, Any
 
 def _clear_settings_cache_on_change(**kwargs: Any) -> None:
     """Drop resolved values when override_settings() swaps Django settings."""
-    _SETTINGS_CACHE.clear()
+    with _SETTINGS_LOCK:
+        _SETTINGS_CACHE.clear()
 
 
 setting_changed.connect(

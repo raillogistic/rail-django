@@ -3,11 +3,15 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Any
+
 from django.db import transaction
 from django.db.models import Count, Q
+from django.utils import timezone
 
 from ..models import ImportBatch, ImportBatchStatus, ImportRow, ImportRowStatus
 from ..types import ImportRowPatch
+from .access_control import _has_permission, _to_user_id
 
 
 def create_import_batch(
@@ -32,13 +36,11 @@ def create_import_batch(
     )
 
 
-def get_import_batch(batch_id: str) -> ImportBatch | None:
-    return (
-        ImportBatch.objects.select_related()
-        .prefetch_related("rows", "issues", "simulation_snapshots")
-        .filter(id=batch_id)
-        .first()
-    )
+def get_import_batch(batch_id: str, *, include_relations: bool = False) -> ImportBatch | None:
+    qs = ImportBatch.objects
+    if include_relations:
+        qs = qs.select_related().prefetch_related("rows", "issues", "simulation_snapshots")
+    return qs.filter(id=batch_id).first()
 
 
 def list_import_batches(
@@ -48,7 +50,9 @@ def list_import_batches(
     app_label: str | None = None,
     model_name: str | None = None,
     status: str | None = None,
+    user: Any = None,
 ) -> tuple[int, list[ImportBatch]]:
+    """List batches, limited to the models ``user`` may import when given."""
     safe_page = max(1, page)
     safe_per_page = max(1, min(per_page, 200))
 
@@ -58,6 +62,7 @@ def list_import_batches(
         "model_name",
         "template_id",
         "template_version",
+        "uploaded_by_user_id",
         "status",
         "total_rows",
         "valid_rows",
@@ -77,6 +82,18 @@ def list_import_batches(
     if status:
         queryset = queryset.filter(status=status)
 
+    if user is not None and not getattr(user, "is_superuser", False):
+        owner_id = _to_user_id(user)
+        if not owner_id:
+            return 0, []
+        queryset = queryset.filter(uploaded_by_user_id=owner_id)
+        models = ImportBatch.objects.order_by().values_list("app_label", "model_name")
+        allowed = Q(pk__in=[])
+        for batch_app, batch_model in models.distinct():
+            if _has_permission(user, batch_app, batch_model):
+                allowed |= Q(app_label=batch_app, model_name=batch_model)
+        queryset = queryset.filter(allowed)
+
     total = queryset.count()
     start = max(0, (safe_page - 1) * safe_per_page)
     end = start + safe_per_page
@@ -85,20 +102,31 @@ def list_import_batches(
 
 @transaction.atomic
 def patch_import_rows(batch: ImportBatch, patches: Iterable[ImportRowPatch]) -> list[ImportRow]:
-    touched_rows: list[ImportRow] = []
-    for patch in patches:
-        row = (
-            ImportRow.objects.select_for_update()
-            .filter(batch=batch, row_number=patch["row_number"])
-            .first()
+    patch_list = list(patches)
+    if not patch_list:
+        return []
+    edited_by_row = {patch["row_number"]: patch["edited_values"] for patch in patch_list}
+    rows_by_number = {
+        row.row_number: row
+        for row in ImportRow.objects.select_for_update().filter(
+            batch=batch,
+            row_number__in=list(edited_by_row.keys()),
         )
+    }
+    now = timezone.now()
+    touched_rows: list[ImportRow] = []
+    for patch in patch_list:
+        row = rows_by_number.get(patch["row_number"])
         if row is None:
             continue
         row.edited_values = patch["edited_values"]
-        row.save(update_fields=["edited_values", "updated_at"])
+        row.updated_at = now
         touched_rows.append(row)
 
     if touched_rows:
+        ImportRow.objects.bulk_update(
+            touched_rows, ["edited_values", "updated_at"], batch_size=500
+        )
         batch.status = ImportBatchStatus.REVIEWING
         batch.save(update_fields=["status", "updated_at"])
 

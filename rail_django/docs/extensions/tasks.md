@@ -23,7 +23,7 @@ RAIL_DJANGO_GRAPHQL = {
         "backend": "thread",
         "default_queue": "default",
         "result_ttl_seconds": 86400,  # 24 hours
-        "max_retries": 3,
+        "max_retries": 0,  # a retry runs the whole function again
         "track_in_database": True,
         "emit_subscriptions": True,
     },

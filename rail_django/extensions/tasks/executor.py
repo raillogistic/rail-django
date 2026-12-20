@@ -2,25 +2,29 @@
 Task execution logic and backend integration.
 """
 
+import atexit
 import inspect
 import logging
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import timedelta
 from types import SimpleNamespace
 from typing import Any, Callable, Optional
 
 import graphene
 from django.contrib.auth import get_user_model
+from django.db import close_old_connections, connections
 from django.utils import timezone
 from graphene.types.generic import GenericScalar
+
+from ...config_proxy import get_setting
 
 from ...generators.subscriptions.utils import RailSubscription
 from .models import TaskExecution, TaskStatus
 from .config import get_task_settings
 from .utils import (
     _update_task_execution,
-    _normalize_task_result,
     _safe_json_value,
     _build_task_group,
     _resolve_schema_name,
@@ -31,16 +35,104 @@ from .utils import (
 logger = logging.getLogger(__name__)
 
 _TASK_SUBSCRIPTION_CLASS: Optional[type] = None
+_TASK_EXECUTOR: Optional[ThreadPoolExecutor] = None
+_TASK_EXECUTOR_WORKERS: int = 0
+_TASK_EXECUTOR_LOCK = threading.Lock()
+_CANCELED_TASK_IDS: set[str] = set()
+_CANCELED_LOCK = threading.Lock()
+
+
+class TaskCanceledError(Exception):
+    """Raised when a background task is cooperatively canceled."""
+
+
+def _shutdown_task_executor() -> None:
+    global _TASK_EXECUTOR, _TASK_EXECUTOR_WORKERS
+    with _TASK_EXECUTOR_LOCK:
+        executor = _TASK_EXECUTOR
+        _TASK_EXECUTOR = None
+        _TASK_EXECUTOR_WORKERS = 0
+    if executor is not None:
+        try:
+            executor.shutdown(wait=False)
+        except Exception:
+            pass
+
+
+def _get_task_executor(schema_name: str) -> ThreadPoolExecutor:
+    global _TASK_EXECUTOR, _TASK_EXECUTOR_WORKERS
+    raw_workers = get_setting("task_settings.max_workers", 4, schema_name)
+    try:
+        max_workers = max(1, min(64, int(raw_workers or 4)))
+    except (TypeError, ValueError):
+        max_workers = 4
+    with _TASK_EXECUTOR_LOCK:
+        if _TASK_EXECUTOR is None or _TASK_EXECUTOR_WORKERS != max_workers:
+            if _TASK_EXECUTOR is not None:
+                try:
+                    _TASK_EXECUTOR.shutdown(wait=False)
+                except Exception:
+                    pass
+            _TASK_EXECUTOR = ThreadPoolExecutor(
+                max_workers=max_workers,
+                thread_name_prefix="rail-task-worker",
+            )
+            _TASK_EXECUTOR_WORKERS = max_workers
+            atexit.register(_shutdown_task_executor)
+        return _TASK_EXECUTOR
+
+
+def cancel_task(task_id: str, *, schema_name: str = "default") -> bool:
+    """Cooperatively cancel a task by marking it canceled."""
+    tid = str(task_id)
+    with _CANCELED_LOCK:
+        _CANCELED_TASK_IDS.add(tid)
+    updated = TaskExecution.objects.filter(
+        pk=tid,
+        status__in=[TaskStatus.PENDING, TaskStatus.RUNNING, TaskStatus.RETRYING],
+    ).update(
+        status=TaskStatus.CANCELED,
+        completed_at=timezone.now(),
+        updated_at=timezone.now(),
+    )
+    if updated:
+        _update_task_execution(tid, schema_name=schema_name, status=TaskStatus.CANCELED)
+    return bool(updated)
+
+
+def _is_task_canceled(task_id: str, *, track_in_database: bool = True) -> bool:
+    tid = str(task_id)
+    with _CANCELED_LOCK:
+        if tid in _CANCELED_TASK_IDS:
+            return True
+    if not track_in_database:
+        return False
+    return TaskExecution.objects.filter(pk=tid, status=TaskStatus.CANCELED).exists()
 
 
 class TaskExecutionHandle:
-    def __init__(self, task_id: str, schema_name: str, *, track_progress: bool = True):
+    def __init__(
+        self,
+        task_id: str,
+        schema_name: str,
+        *,
+        track_progress: bool = True,
+        track_in_database: bool = True,
+    ):
         self.task_id = str(task_id)
         self.schema_name = schema_name
         self.track_progress = track_progress
+        self.track_in_database = track_in_database
+
+    def is_canceled(self) -> bool:
+        return _is_task_canceled(self.task_id, track_in_database=self.track_in_database)
+
+    def raise_if_canceled(self) -> None:
+        if self.is_canceled():
+            raise TaskCanceledError(f"Task {self.task_id} was canceled.")
 
     def update_progress(self, progress: int, message: Optional[str] = None) -> None:
-        if not self.track_progress:
+        if not self.track_progress or not self.track_in_database:
             return
         metadata_update: Optional[dict[str, Any]] = None
         if message is not None:
@@ -90,10 +182,10 @@ def _get_task_subscription_class() -> Optional[type]:
         def publish(payload, info, task_id: str):
             task = TaskExecution.objects.filter(pk=task_id).first()
             if not task or _task_is_expired(task):
-                return RailSubscription.SKIP
+                return None
             schema_name = _resolve_schema_name(info)
             if not _task_access_allowed(info.context, task, schema_name):
-                return RailSubscription.SKIP
+                return None
             return {
                 "task_id": str(task.id),
                 "status": task.status,
@@ -118,11 +210,12 @@ def _build_task_context(payload: dict[str, Any], task_id: str) -> SimpleNamespac
     tenant_id = payload.get("tenant_id")
     headers = payload.get("headers") or {}
     track_progress = bool(payload.get("track_progress", True))
+    track_in_database = bool(payload.get("track_in_database", True))
 
     user = None
     if user_id:
         try:
-            user = get_user_model().objects.filter(pk=user_id).first()
+            user = get_user_model().objects.filter(pk=user_id, is_active=True).first()
         except Exception:
             user = None
 
@@ -130,6 +223,7 @@ def _build_task_context(payload: dict[str, Any], task_id: str) -> SimpleNamespac
         task_id=task_id,
         schema_name=schema_name,
         track_progress=track_progress,
+        track_in_database=track_in_database,
     )
     context = SimpleNamespace(
         user=user,
@@ -169,74 +263,115 @@ def _execute_task(
     payload: dict[str, Any],
     context_payload: dict[str, Any],
 ) -> None:
+    close_old_connections()
     schema_name = context_payload.get("schema_name") or "default"
     settings_obj = get_task_settings(schema_name)
+    track_db = bool(
+        context_payload.get("track_in_database", settings_obj.track_in_database)
+    )
     attempts = 0
     raw_retries = context_payload.get("max_retries", settings_obj.max_retries)
     try:
         max_retries = max(0, int(raw_retries))
     except (TypeError, ValueError):
         max_retries = settings_obj.max_retries
-    while True:
-        attempts += 1
-        now = timezone.now()
-        updates = {
-            "status": TaskStatus.RUNNING,
-            "started_at": now,
-            "attempts": attempts,
-        }
-        _update_task_execution(task_id, schema_name=schema_name, **updates)
-
-        try:
-            callable_target = func or _import_callable(func_path or "")
-            if callable_target is None:
-                raise RuntimeError("Task callable is not available.")
-            info = _build_task_context(context_payload, task_id)
-            call_mode = context_payload.get("call_mode", "root_info")
-            result = _call_task_callable(callable_target, info, payload, call_mode)
-            result_value = _safe_json_value(result)
-            completed_at = timezone.now()
-            expires_at = None
-            if settings_obj.result_ttl_seconds:
-                expires_at = completed_at + timedelta(seconds=settings_obj.result_ttl_seconds)
-            _update_task_execution(
-                task_id,
-                schema_name=schema_name,
-                status=TaskStatus.SUCCESS,
-                progress=100,
-                result=result_value,
-                completed_at=completed_at,
-                expires_at=expires_at,
-                error=None,
-            )
-            _normalize_task_result(task_id, schema_name=schema_name)
-            return
-        except Exception as exc:
-            error_text = str(exc)
-            if attempts <= max_retries:
+    try:
+        while True:
+            if _is_task_canceled(task_id, track_in_database=track_db):
+                return
+            attempts += 1
+            now = timezone.now()
+            if track_db:
                 _update_task_execution(
                     task_id,
                     schema_name=schema_name,
-                    status=TaskStatus.RETRYING,
-                    error=error_text,
+                    status=TaskStatus.RUNNING,
+                    started_at=now,
+                    attempts=attempts,
                 )
-                if settings_obj.retry_backoff:
-                    delay = min(60, 2 ** (attempts - 1))
-                    time.sleep(delay)
-                continue
-            completed_at = timezone.now()
-            expires_at = None
-            if settings_obj.result_ttl_seconds:
-                expires_at = completed_at + timedelta(seconds=settings_obj.result_ttl_seconds)
-            _update_task_execution(
-                task_id,
-                schema_name=schema_name,
-                status=TaskStatus.FAILED,
-                error=error_text,
-                completed_at=completed_at,
-                expires_at=expires_at,
-            )
-            return
+
+            try:
+                callable_target = func or _import_callable(func_path or "")
+                if callable_target is None:
+                    raise RuntimeError("Task callable is not available.")
+                info = _build_task_context(context_payload, task_id)
+                call_mode = context_payload.get("call_mode", "root_info")
+                result = _call_task_callable(callable_target, info, payload, call_mode)
+                if _is_task_canceled(task_id, track_in_database=track_db):
+                    return
+                result_value = _safe_json_value(result)
+                completed_at = timezone.now()
+                expires_at = None
+                if settings_obj.result_ttl_seconds:
+                    expires_at = completed_at + timedelta(seconds=settings_obj.result_ttl_seconds)
+                if track_db:
+                    _update_task_execution(
+                        task_id,
+                        schema_name=schema_name,
+                        status=TaskStatus.SUCCESS,
+                        progress=100,
+                        result=result_value,
+                        completed_at=completed_at,
+                        expires_at=expires_at,
+                        error=None,
+                    )
+                return
+            except TaskCanceledError:
+                if track_db:
+                    _update_task_execution(
+                        task_id,
+                        schema_name=schema_name,
+                        status=TaskStatus.CANCELED,
+                        completed_at=timezone.now(),
+                    )
+                return
+            except Exception as exc:
+                if _is_task_canceled(task_id, track_in_database=track_db):
+                    return
+                error_text = str(exc)
+                if attempts <= max_retries:
+                    if track_db:
+                        _update_task_execution(
+                            task_id,
+                            schema_name=schema_name,
+                            status=TaskStatus.RETRYING,
+                            error=error_text,
+                        )
+                    if settings_obj.retry_backoff:
+                        delay = min(60, 2 ** (attempts - 1))
+                        time.sleep(delay)
+                    continue
+                completed_at = timezone.now()
+                expires_at = None
+                if settings_obj.result_ttl_seconds:
+                    expires_at = completed_at + timedelta(seconds=settings_obj.result_ttl_seconds)
+                if track_db:
+                    _update_task_execution(
+                        task_id,
+                        schema_name=schema_name,
+                        status=TaskStatus.FAILED,
+                        error=error_text,
+                        completed_at=completed_at,
+                        expires_at=expires_at,
+                    )
+                return
+    finally:
+        with _CANCELED_LOCK:
+            _CANCELED_TASK_IDS.discard(str(task_id))
+        close_old_connections()
+
+
+def _execute_task_in_thread(
+    task_id: str,
+    func: Optional[Callable[..., Any]],
+    func_path: Optional[str],
+    payload: dict[str, Any],
+    context_payload: dict[str, Any],
+) -> None:
+    try:
+        _execute_task(task_id, func, func_path, payload, context_payload)
+    finally:
+        connections.close_all()
 
 
 def _schedule_task_execution(
@@ -255,12 +390,15 @@ def _schedule_task_execution(
         return None
 
     if backend == "thread":
-        thread = threading.Thread(
-            target=_execute_task,
-            args=(task_id, func, func_path, payload, context_payload),
-            daemon=True,
+        executor = _get_task_executor(schema_name)
+        executor.submit(
+            _execute_task_in_thread,
+            task_id,
+            func,
+            func_path,
+            payload,
+            context_payload,
         )
-        thread.start()
         return None
 
     if backend == "celery":

@@ -34,11 +34,6 @@ class Command(BaseCommand):
             parser: Parser d'arguments
         """
         parser.add_argument(
-            "--fix",
-            action="store_true",
-            help="Tente de corriger automatiquement les problèmes détectés",
-        )
-        parser.add_argument(
             "--verbose",
             action="store_true",
             help="Affichage détaillé des vérifications",
@@ -60,7 +55,6 @@ class Command(BaseCommand):
         """
         self.verbosity = options.get("verbosity", 1)
         self.verbose = options.get("verbose", False)
-        self.fix_issues = options.get("fix", False)
         self.output_format = options.get("format", "text")
 
         try:
@@ -138,15 +132,23 @@ class Command(BaseCommand):
         middleware = getattr(settings, "MIDDLEWARE", [])
 
         # Vérifier la présence des middlewares de sécurité
-        auth_middleware = "rail_django.middleware.GraphQLAuthenticationMiddleware"
-        rate_limit_middleware = "rail_django.middleware.GraphQLRateLimitMiddleware"
+        auth_middleware = "rail_django.middleware.auth.GraphQLAuthenticationMiddleware"
+        rate_limit_middleware = "rail_django.middleware.auth.GraphQLRateLimitMiddleware"
+        auth_aliases = {
+            auth_middleware,
+            "rail_django.middleware.GraphQLAuthenticationMiddleware",
+        }
+        rate_limit_aliases = {
+            rate_limit_middleware,
+            "rail_django.middleware.GraphQLRateLimitMiddleware",
+        }
 
-        if auth_middleware not in middleware:
+        if not any(mw in middleware for mw in auth_aliases):
             result["critical_issues"].append(
                 f"Middleware d'authentification manquant: {auth_middleware}"
             )
 
-        if rate_limit_middleware not in middleware:
+        if not any(mw in middleware for mw in rate_limit_aliases):
             result["warnings"].append(
                 f"Middleware de limitation de débit manquant: {rate_limit_middleware}"
             )

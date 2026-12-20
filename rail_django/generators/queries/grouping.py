@@ -8,11 +8,13 @@ from typing import Any, Optional, Type
 import graphene
 from django.core.exceptions import FieldDoesNotExist, ImproperlyConfigured
 from django.db import models
+from graphql import GraphQLError
 from django.db.models import Count, ForeignKey, ManyToManyField, OneToOneField
 from django.utils.translation import gettext_lazy as _
 
 from ...core.meta import get_model_graphql_meta
 from ...security.field_permissions import check_paths_readable, check_where_readable
+from ..related_access import get_visible_queryset
 
 # Translatable label for empty/null group values
 EMPTY_GROUP_LABEL = _("Not specified")
@@ -48,7 +50,7 @@ def _resolve_group_by_field(
         except FieldDoesNotExist:
             logger.debug(f"Field '{segment}' not found on {current_model.__name__}")
             return None
-        if isinstance(final_field, ManyToManyField):
+        if isinstance(final_field, (ManyToManyField, models.ForeignObjectRel)):
             return None
         if isinstance(final_field, (ForeignKey, OneToOneField)) and getattr(
             final_field, "remote_field", None
@@ -126,6 +128,7 @@ def generate_grouping_query(
 
         user = getattr(info.context, "user", None)
         where = kwargs.get("where")
+        include_ids = kwargs.get("include")
         basic_filters = {
             k: v
             for k, v in kwargs.items()
@@ -155,9 +158,18 @@ def generate_grouping_query(
         queryset = self.optimizer.optimize_queryset(queryset, info, model)
 
         # Apply nested 'where' filtering (Prisma/Hasura style)
-        if where and nested_filter_applicator:
+        effective_where = dict(where) if isinstance(where, dict) else where
+        if include_ids:
+            if isinstance(effective_where, dict):
+                existing_inc = effective_where.get("include") or []
+                if not isinstance(existing_inc, list):
+                    existing_inc = [existing_inc]
+                effective_where["include"] = [*existing_inc, *list(include_ids)]
+            else:
+                effective_where = {"include": list(include_ids)}
+        if effective_where and nested_filter_applicator:
             queryset = nested_filter_applicator.apply_where_filter(
-                queryset, where, model, user=user
+                queryset, effective_where, model, user=user, info=info
             )
 
         # Apply basic filtering
@@ -194,11 +206,18 @@ def generate_grouping_query(
             if related_ids:
                 try:
                     related_model = field.remote_field.model
-                    related_map = related_model._default_manager.using(queryset.db).in_bulk(
+                    visible_related_qs = get_visible_queryset(
+                        info,
+                        related_model,
+                        schema_name=self.schema_name,
+                        operation="list",
+                        enforce_access=True,
+                    )
+                    related_map = visible_related_qs.using(queryset.db).in_bulk(
                         related_ids
                     )
-                except (AttributeError, TypeError) as e:
-                    # Missing remote_field or invalid model access
+                except (AttributeError, TypeError, GraphQLError) as e:
+                    # Missing remote_field, invalid model access, or denied view permission
                     logger.debug(
                         f"Could not fetch related objects for {field.name}: {e}"
                     )

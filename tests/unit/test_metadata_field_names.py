@@ -63,7 +63,8 @@ class TestMetadataFieldNames(TestCase):
         ):
             property_fields = self.extractor._extract_property_fields(
                 FieldNameTestModel,
-                user=None,
+                # No user means no rights: metadata then hides every field.
+                user=SimpleNamespace(is_superuser=True, is_authenticated=True, pk=1),
                 graphql_meta=None,
                 existing_field_names=set(),
                 field_metadata={},

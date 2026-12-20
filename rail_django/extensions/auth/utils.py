@@ -9,7 +9,6 @@ import logging
 from typing import TYPE_CHECKING, Optional, Any
 
 from django.apps import apps
-from django.contrib.auth import get_user_model
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AbstractUser
@@ -237,15 +236,8 @@ def get_user_from_token(token: str) -> Optional["AbstractUser"]:
     # Import here to avoid circular imports
     from .jwt import JWTManager
 
-    payload = JWTManager.verify_token(token, expected_type="access")
-    if not payload:
-        return None
-
-    try:
-        User = get_user_model()
-        return User.objects.get(id=payload["user_id"])
-    except User.DoesNotExist:
-        return None
+    session = JWTManager.authenticate(token)
+    return session[0] if session else None
 
 
 def authenticate_request(info) -> Optional["AbstractUser"]:

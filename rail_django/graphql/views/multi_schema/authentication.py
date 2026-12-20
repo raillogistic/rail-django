@@ -62,8 +62,9 @@ class AuthenticationMixin:
         if not auth_required and not superuser_only:
             return True
 
-        auth_header = request.META.get("HTTP_AUTHORIZATION", "")
-        if auth_header.startswith("Bearer ") or auth_header.startswith("Token "):
+        auth_header = request.META.get("HTTP_AUTHORIZATION", "").strip()
+        auth_lower = auth_header.lower()
+        if auth_lower.startswith("bearer ") or auth_lower.startswith("token "):
             if self._validate_token(auth_header, schema_settings, request=request):
                 user = self._resolve_request_user(request)
                 if superuser_only and not (user and getattr(user, "is_superuser", False)):
@@ -79,20 +80,17 @@ class AuthenticationMixin:
     ) -> bool:
         """Validate authentication token for schema access."""
         try:
-            if auth_header.startswith("Bearer "): token = auth_header.split(" ")[1]
-            elif auth_header.startswith("Token "): token = auth_header.split(" ")[1]
-            else: return False
+            stripped = auth_header.strip()
+            lowered = stripped.lower()
+            if lowered.startswith("bearer ") or lowered.startswith("token "):
+                token = stripped.split(None, 1)[1]
+            else:
+                return False
 
             from ....extensions.auth import JWTManager
-            payload = JWTManager.verify_token(token, expected_type="access")
-            if not payload: return False
-
-            user_id = payload.get("user_id") or payload.get("sub")
-            if not user_id: return False
-
-            from django.contrib.auth import get_user_model
-            user = get_user_model().objects.filter(id=user_id, is_active=True).first()
-            if not user: return False
+            session = JWTManager.authenticate(token)
+            if not session: return False
+            user, payload = session
 
             if request is not None:
                 request.user = user

@@ -13,6 +13,8 @@ from __future__ import annotations
 from io import BytesIO
 from typing import Any, Optional
 
+from rail_django.utils.sanitization import keep_xlsx_text
+
 from .base import ExportRenderer
 
 try:
@@ -112,7 +114,8 @@ class XlsxRenderer(ExportRenderer):
 
         # Write header
         for col_idx, name in enumerate(column_names, 1):
-            cell = ws.cell(row=1, column=col_idx, value=label_map.get(name, name))
+            header_text = str(label_map.get(name, name))
+            cell = keep_xlsx_text(ws.cell(row=1, column=col_idx, value=header_text))
             cell.font = header_font
             cell.fill = header_fill
             cell.alignment = header_align
@@ -124,12 +127,12 @@ class XlsxRenderer(ExportRenderer):
                 if isinstance(value, (list, dict)):
                     import json
                     value = json.dumps(value, ensure_ascii=False, default=str)
-                ws.cell(row=row_idx, column=col_idx, value=value)
+                keep_xlsx_text(ws.cell(row=row_idx, column=col_idx, value=value))
 
         # Auto-width columns
         if auto_width:
             for col_idx, name in enumerate(column_names, 1):
-                header_len = len(label_map.get(name, name))
+                header_len = len(str(label_map.get(name, name)))
                 max_len = header_len
                 for row in rows[:100]:  # Sample first 100 rows for perf
                     val = row.get(name)

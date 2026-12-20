@@ -39,15 +39,20 @@ class WebhookSink(EventSink):
             return
 
         try:
-            import requests
-            response = requests.post(
+            from rail_django.utils.network import safe_http_request, webhook_url_rules
+
+            headers = dict(self.headers or {})
+            headers.setdefault("Content-Type", "application/json")
+            response = safe_http_request(
+                "POST",
                 self.url,
-                data=json.dumps(event.to_dict(), cls=DjangoJSONEncoder),
-                headers=self.headers,
+                data=json.dumps(event.to_dict(), cls=DjangoJSONEncoder).encode("utf-8"),
+                headers=headers,
                 timeout=self.timeout,
+                max_redirects=0,
+                **webhook_url_rules(self.url),
             )
-            response.raise_for_status()
-        except ImportError:
-            logger.warning("requests library not installed, webhook disabled")
+            if response.status_code >= 400:
+                raise RuntimeError(f"Webhook returned HTTP {response.status_code}")
         except Exception as e:
             logger.warning(f"Failed to send event to webhook: {e}")

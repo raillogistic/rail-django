@@ -421,7 +421,7 @@ def test_model_form_initial_data_requires_view_access(gql_client):
     result = gql_client.execute(query, variables={"id": str(product.pk)}, user=limited_user)
     assert result.get("errors")
     message = str(result["errors"][0]["message"]).lower()
-    assert "permission required" in message or "authentication required" in message
+    assert "access denied" in message or "permission required" in message
 
 
 def test_model_form_initial_data_unknown_model_returns_graphql_error(gql_client):

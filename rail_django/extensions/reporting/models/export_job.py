@@ -12,6 +12,7 @@ Attributes:
 from __future__ import annotations
 
 from django.conf import settings
+from django.core.exceptions import ValidationError
 from django.core.files.base import ContentFile
 from django.db import models
 from django.utils import timezone
@@ -21,6 +22,25 @@ from rail_django.core.decorators import confirm_action
 
 from ..types import ReportingError, ReportingExecutionContext
 from ..security import _reporting_export_operations, _reporting_roles
+
+
+ALLOWED_RENDER_OPTIONS = {
+    "title",
+    "description",
+    "orientation",
+    "page_size",
+    "columns",
+    "delimiter",
+    "encoding",
+    "include_header",
+    "sheet_name",
+    "auto_width",
+    "freeze_header",
+    "indent",
+}
+ALLOWED_RENDER_ORIENTATIONS = {"portrait", "landscape"}
+ALLOWED_RENDER_PAGE_SIZES = {"A3", "A4", "A5", "B4", "B5", "LETTER", "LEGAL"}
+DEFAULT_EXPORT_MAX_ROWS = 5_000
 
 
 class ReportingExportJob(models.Model):
@@ -178,6 +198,39 @@ class ReportingExportJob(models.Model):
     def __str__(self) -> str:
         return f"{self.title} ({self.format})"
 
+    def clean(self) -> None:
+        super().clean()
+        if self.render_options is not None:
+            if not isinstance(self.render_options, dict):
+                raise ValidationError(
+                    {"render_options": "Les options de rendu doivent etre un objet JSON."}
+                )
+            unknown_keys = set(self.render_options.keys()) - ALLOWED_RENDER_OPTIONS
+            if unknown_keys:
+                raise ValidationError(
+                    {
+                        "render_options": (
+                            f"Options de rendu non autorisees: {', '.join(sorted(unknown_keys))}"
+                        )
+                    }
+                )
+            orientation = self.render_options.get("orientation")
+            if (
+                orientation is not None
+                and str(orientation).strip().lower() not in ALLOWED_RENDER_ORIENTATIONS
+            ):
+                raise ValidationError(
+                    {"render_options": f"Orientation PDF non autorisee: {orientation}"}
+                )
+            page_size = self.render_options.get("page_size")
+            if (
+                page_size is not None
+                and str(page_size).strip().upper() not in ALLOWED_RENDER_PAGE_SIZES
+            ):
+                raise ValidationError(
+                    {"render_options": f"Format de page PDF non autorise: {page_size}"}
+                )
+
     @staticmethod
     def resolve_visible_queryset(queryset, info, **kwargs):
         user = getattr(getattr(info, "context", None), "user", None)
@@ -216,6 +269,10 @@ class ReportingExportJob(models.Model):
                     ),
                     blocks[0],
                 )
+                reporting_cfg = getattr(settings, "RAIL_DJANGO_REPORTING", None) or {}
+                configured_cap = reporting_cfg.get("export_max_rows", DEFAULT_EXPORT_MAX_ROWS)
+                dataset_cap = (block.visualization.dataset.metadata or {}).get("max_limit")
+                export_limit = min(int(configured_cap), int(dataset_cap)) if dataset_cap else int(configured_cap)
                 return block.visualization.render(
                     context=context,
                     filters={
@@ -223,7 +280,7 @@ class ReportingExportJob(models.Model):
                             self.filters, block.visualization.dataset.code
                         )
                     },
-                    limit=10_000,
+                    limit=max(1, export_limit),
                 )["dataset"]
             return self.report.build_payload(context=context, quick="", limit=500, filters=self.filters)
         if self.visualization:
@@ -258,7 +315,11 @@ class ReportingExportJob(models.Model):
         except ValueError as exc:
             raise ReportingError(str(exc)) from exc
 
-        options = dict(self.render_options or {})
+        options = {
+            k: v
+            for k, v in (self.render_options or {}).items()
+            if k in ALLOWED_RENDER_OPTIONS
+        }
         # Inject metadata into options for renderers that support it
         if "title" not in options:
             options["title"] = self.title
@@ -274,34 +335,43 @@ class ReportingExportJob(models.Model):
         confirm_label="Lancer",
         severity="primary",
     )
-    def run_export(self, context=None) -> bool:
+    def run_export(self, context=None, *, system_initiated: bool = False) -> bool:
         """
         Execute the export: build payload, render file, and save results.
 
         Returns:
             ``True`` if export succeeded, ``False`` otherwise.
         """
-        if not self.requested_by_id:
-            raise ReportingError("Le demandeur de l export est obligatoire.")
         user = getattr(context, "user", None)
-        if not getattr(user, "is_superuser", False) and self.requested_by_id != getattr(
-            user, "pk", None
-        ):
-            raise ReportingError("Vous n etes pas autorise a executer cet export.")
+        if not system_initiated:
+            if not self.requested_by_id:
+                raise ReportingError("Le demandeur de l export est obligatoire.")
+            if not getattr(user, "is_superuser", False) and self.requested_by_id != getattr(
+                user, "pk", None
+            ):
+                raise ReportingError("Vous n etes pas autorise a executer cet export.")
 
         self.status = self.ExportStatus.RUNNING
         self.started_at = timezone.now()
         self.save(update_fields=["status", "started_at"])
         try:
             # Build the data payload
-            self.payload = self._build_payload()
+            payload = self._build_payload()
 
             # Render to file using the appropriate renderer
-            file_bytes, filename = self._render_file(self.payload)
+            file_bytes, filename = self._render_file(payload)
 
             # Save the generated file
             self.file.save(filename, ContentFile(file_bytes), save=False)
             self.file_size = len(file_bytes)
+            rows = payload.get("rows") if isinstance(payload, dict) else None
+            columns = payload.get("columns", []) if isinstance(payload, dict) else []
+            self.payload = {
+                "format": self.format,
+                "row_count": len(rows) if isinstance(rows, list) else 0,
+                "file_size": self.file_size,
+                "columns": columns,
+            }
 
             self.status = self.ExportStatus.COMPLETED
             self.finished_at = timezone.now()

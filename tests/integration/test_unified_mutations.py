@@ -9,8 +9,10 @@ import pytest
 from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import TestCase
 from django.test.utils import override_settings
-from unittest.mock import Mock
+from unittest.mock import Mock, patch
 
+from rail_django.core.meta import get_model_graphql_meta
+from rail_django.core.meta.config import FieldRelationConfig, RelationOperationConfig
 from test_app.models import Category, Comment, Document, Post, Product, Tag
 
 
@@ -285,6 +287,14 @@ class TestUnifiedMutations(TestCase):
         input_data = {"posts": {"connect": [str(post.id)]}}
 
         info = create_info(self.user)
+        relations = get_model_graphql_meta(Category).relations_config
+        locked = FieldRelationConfig(
+            connect=RelationOperationConfig(allow_reparent=False)
+        )
+        with patch.dict(relations, {"posts": locked}):
+            res = mutation.mutate(None, info, id=str(cat.id), input=input_data)
+        self.assertFalse(res.ok)
+
         res = mutation.mutate(None, info, id=str(cat.id), input=input_data)
 
         self.assertTrue(res.ok)

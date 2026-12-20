@@ -147,12 +147,19 @@ class PermissionEvaluationMixin:
                 return bool(resolved)
 
         user = context.user
+        user_pk = getattr(user, "pk", None)
         for attr in ("owner", "created_by", "user"):
+            fk_attr = f"{attr}_id"
+            if hasattr(obj, fk_attr):
+                fk_value = getattr(obj, fk_attr, None)
+                if user_pk is not None and fk_value == user_pk:
+                    return True
+                continue
             if hasattr(obj, attr):
                 value = getattr(obj, attr)
                 if value == user:
                     return True
-                if getattr(value, "pk", value) == getattr(user, "pk", user):
+                if user_pk is not None and getattr(value, "pk", value) == user_pk:
                     return True
         return False
 
@@ -178,15 +185,27 @@ class PermissionEvaluationMixin:
                 return bool(resolved)
 
         user = context.user
-        if hasattr(obj, "assigned_to"):
+        user_pk = getattr(user, "pk", None)
+        if hasattr(obj, "assigned_to_id"):
+            assigned_to_id = getattr(obj, "assigned_to_id", None)
+            if user_pk is not None and assigned_to_id == user_pk:
+                return True
+            if hasattr(obj, "assignees"):
+                pass
+            else:
+                return False
+        elif hasattr(obj, "assigned_to"):
             assigned_to = obj.assigned_to
             if assigned_to == user:
                 return True
-            return getattr(assigned_to, "pk", assigned_to) == getattr(user, "pk", user)
+            return user_pk is not None and getattr(assigned_to, "pk", assigned_to) == user_pk
 
         if hasattr(obj, "assignees"):
             try:
-                assignees = obj.assignees.all()
+                assignees_mgr = obj.assignees
+                if user_pk is not None and hasattr(assignees_mgr, "filter"):
+                    return assignees_mgr.filter(pk=user_pk).exists()
+                assignees = assignees_mgr.all()
             except Exception:
                 return False
             return user in assignees

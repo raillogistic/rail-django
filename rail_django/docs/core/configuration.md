@@ -106,8 +106,8 @@ Rail Django audits mutations by default when `GRAPHQL_ENABLE_AUDIT_LOGGING` is
 enabled.
 
 `limited_query_fields` lets you apply depth and complexity limits only to the
-root queries or operation names you list. When the list is empty, the
-query-complexity middleware skips query limit enforcement.
+root queries or operation names you list. When the list is empty, the limits
+apply to every operation.
 
 ## `middleware_settings`
 

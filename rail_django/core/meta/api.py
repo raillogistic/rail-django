@@ -171,6 +171,7 @@ class GraphQLMetaAPIMixin:
         *,
         user: Optional[Any] = None,
         instance: Optional[models.Model] = None,
+        assume_condition: bool = False,
     ) -> dict[str, Any]:
         """
         Evaluate the configured access guard without raising.
@@ -179,6 +180,8 @@ class GraphQLMetaAPIMixin:
             operation: The operation name
             user: The user to check access for
             instance: Optional model instance for instance-level checks
+            assume_condition: Treat the guard condition as met, to answer
+                "could this be allowed?" before any record is known
 
         Returns:
             Dictionary with guarded, allowed, and reason keys
@@ -227,7 +230,9 @@ class GraphQLMetaAPIMixin:
             if not permission_allowed:
                 failure_reasons.append("Permission manquante")
 
-        if guard.condition:
+        if guard.condition and assume_condition:
+            criteria_results.append(True)
+        elif guard.condition:
             condition_callable = resolve_condition_callable(
                 guard.condition, self.model_class
             )

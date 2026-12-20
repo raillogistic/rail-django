@@ -63,10 +63,11 @@ SQL_INJECTION_PATTERNS = [
     r"\bunion\s+select\b",
 ]
 
+# Only real markup: "onduleur=3" or "cours javascript: bases" are ordinary text.
 XSS_PATTERNS = [
     r"<script\b",
-    r"javascript:",
-    r"\bon\w{3,}\s*=",
+    r"(?:^|=)\s*[\"']?\s*javascript:",
+    r"<[^<>]*\son\w{3,}\s*=",
     r"<iframe\b",
     r"<object\b",
     r"<embed\b",

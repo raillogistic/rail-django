@@ -7,6 +7,8 @@ including column width calculation and sheet-level formatting.
 
 from typing import Any, Dict, List, Union
 
+from rail_django.utils.sanitization import keep_xlsx_text
+
 # Optional openpyxl support
 try:
     from openpyxl.utils import get_column_letter
@@ -88,8 +90,8 @@ def render_excel_sheet(
     for row_idx, row_data in enumerate(sheet_data):
         for col_idx, value in enumerate(row_data):
             cell = worksheet.cell(row=row_idx + 1, column=col_idx + 1)
-            formatted_value = _format_cell_value(value, config, col_idx)
-            cell.value = formatted_value
+            cell.value = _format_cell_value(value, config, col_idx)
+            keep_xlsx_text(cell)
 
             if row_idx == 0:
                 # Header row

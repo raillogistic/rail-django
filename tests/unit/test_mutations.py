@@ -16,7 +16,7 @@ from unittest.mock import MagicMock, Mock, patch
 
 import graphene
 import pytest
-from django.contrib.auth.models import User
+from django.contrib.auth.models import Permission, User
 from django.core.exceptions import ValidationError
 from django.db import models, transaction
 from django.test import TestCase
@@ -384,6 +384,9 @@ class TestCustomMethodMutationContracts:
         self.user = User.objects.create_user(
             username="custom_method_user",
             password="pass12345",
+        )
+        self.user.user_permissions.add(
+            Permission.objects.get(codename="change_category")
         )
         self.info = Mock()
         self.info.context = Mock()

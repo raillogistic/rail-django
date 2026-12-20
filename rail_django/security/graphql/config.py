@@ -20,7 +20,9 @@ class SecurityConfig:
     """Configuration de sécurité GraphQL."""
     max_query_complexity: int = 1000
     max_query_depth: int = 15
-    max_field_count: int = 100
+    # Generated metadata and detail queries hold about 250 fields and 80 aliases.
+    max_field_count: int = 1000
+    max_aliases: int = 200
     max_operation_count: int = 10
     enable_introspection: bool = False
     introspection_roles: list[str] = None
@@ -49,7 +51,7 @@ class SecurityConfig:
 default_security_config = SecurityConfig(
     max_query_complexity=getattr(settings, 'GRAPHQL_MAX_QUERY_COMPLEXITY', 1000),
     max_query_depth=getattr(settings, 'GRAPHQL_MAX_QUERY_DEPTH', 15),
-    max_field_count=getattr(settings, 'GRAPHQL_MAX_FIELD_COUNT', 100),
+    max_field_count=getattr(settings, 'GRAPHQL_MAX_FIELD_COUNT', 1000),
     enable_introspection=getattr(settings, 'GRAPHQL_ENABLE_INTROSPECTION', False),
     query_timeout=getattr(settings, 'GRAPHQL_QUERY_TIMEOUT', 30),
     rate_limit_per_minute=getattr(settings, 'GRAPHQL_RATE_LIMIT_PER_MINUTE', 60)

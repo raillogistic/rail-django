@@ -8,7 +8,20 @@ from typing import Any
 from django.http import JsonResponse
 from django.views import View
 
+from ...utils.request import resolve_request_user
 from .aggregator import get_performance_aggregator
+
+try:
+    from ...extensions.auth import get_user_from_token
+except ImportError:  # pragma: no cover
+    get_user_from_token = None
+
+
+def _parse_bounded_limit(raw_value: Any, default: int, max_limit: int = 500) -> int:
+    value = int(raw_value)
+    if value < 1:
+        raise ValueError("limit must be positive")
+    return min(value, max_limit)
 
 
 class GraphQLPerformanceView(View):
@@ -20,18 +33,33 @@ class GraphQLPerformanceView(View):
 
     def get(self, request, *args, **kwargs):
         """Endpoint GET pour récupérer les métriques de performance."""
+        user = resolve_request_user(request, get_user_from_token=get_user_from_token)
+        if not user or not getattr(user, "is_authenticated", False):
+            return JsonResponse({"error": "Authentication required"}, status=401)
+        if not (getattr(user, "is_staff", False) or getattr(user, "is_superuser", False)):
+            return JsonResponse({"error": "Staff privileges required"}, status=403)
+
         action = request.GET.get("action", "stats")
 
         if action == "stats":
             data = self.get_performance_stats()
         elif action == "alerts":
-            limit = int(request.GET.get("limit", 50))
+            try:
+                limit = _parse_bounded_limit(request.GET.get("limit", 50), 50)
+            except (TypeError, ValueError):
+                return JsonResponse({"error": "Invalid limit parameter"}, status=400)
             data = self.get_recent_alerts(limit)
         elif action == "slow_queries":
-            limit = int(request.GET.get("limit", 20))
+            try:
+                limit = _parse_bounded_limit(request.GET.get("limit", 20), 20)
+            except (TypeError, ValueError):
+                return JsonResponse({"error": "Invalid limit parameter"}, status=400)
             data = self.get_slow_queries(limit)
         else:
-            data = {"error": "Invalid action. Use: stats, alerts, or slow_queries"}
+            return JsonResponse(
+                {"error": "Invalid action. Use: stats, alerts, or slow_queries"},
+                status=400,
+            )
 
         return JsonResponse(data, safe=False)
 

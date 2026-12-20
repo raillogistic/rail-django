@@ -60,23 +60,34 @@ def _emit_event(
     action: str,
     context: dict | None = None,
 ):
+    from django.db import transaction
+
     request = get_current_request()
     model_label = instance._meta.label
-    security.emit(
-        event_type,
-        request=request,
-        outcome=Outcome.SUCCESS,
-        action=action,
-        resource_type="model",
-        resource_name=model_label,
-        resource_id=str(instance.pk) if instance.pk is not None else None,
-        context=context or {},
-    )
+    resource_id = str(instance.pk) if instance.pk is not None else None
+    payload_context = dict(context or {})
+
+    def _send() -> None:
+        security.emit(
+            event_type,
+            request=request,
+            outcome=Outcome.SUCCESS,
+            action=action,
+            resource_type="model",
+            resource_name=model_label,
+            resource_id=resource_id,
+            context=payload_context,
+        )
+
+    try:
+        transaction.on_commit(_send)
+    except Exception:
+        _send()
 
 
 @receiver(post_save)
 def audit_model_save(sender, instance, created, update_fields=None, **kwargs):
-    if not _should_audit(instance):
+    if kwargs.get("raw") or not _should_audit(instance):
         return
     event_type = EventType.DATA_CREATE if created else EventType.DATA_UPDATE
     context = {"model": instance._meta.label}
@@ -92,7 +103,7 @@ def audit_model_save(sender, instance, created, update_fields=None, **kwargs):
 
 @receiver(post_delete)
 def audit_model_delete(sender, instance, **kwargs):
-    if not _should_audit(instance):
+    if kwargs.get("raw") or not _should_audit(instance):
         return
     _emit_event(
         EventType.DATA_DELETE,
@@ -104,7 +115,7 @@ def audit_model_delete(sender, instance, **kwargs):
 
 @receiver(m2m_changed)
 def audit_m2m_changed(sender, instance, action, reverse, model, pk_set, **kwargs):
-    if not _should_audit(instance):
+    if kwargs.get("raw") or not _should_audit(instance):
         return
     if action not in {"post_add", "post_remove", "post_clear"}:
         return

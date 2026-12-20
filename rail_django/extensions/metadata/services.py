@@ -59,6 +59,7 @@ def get_model_schema_for_user(
     object_id: Optional[str] = None,
     include_sections: Optional[set[str]] = None,
     include_section_subfields: Optional[dict[str, set[str]]] = None,
+    info: Any = None,
 ) -> dict:
     """Return the same secured model contract used by ``modelSchema``."""
     try:
@@ -74,6 +75,7 @@ def get_model_schema_for_user(
         object_id=object_id,
         include_sections=include_sections,
         include_section_subfields=include_section_subfields,
+        info=info,
     )
 
 

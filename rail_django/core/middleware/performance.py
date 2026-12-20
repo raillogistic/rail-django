@@ -132,9 +132,9 @@ class QueryComplexityMiddleware(BaseMiddleware):
         if path is not None and getattr(path, "prev", None) is not None:
             return next_resolver(root, info, **kwargs)
 
-        # Only analyze queries
+        # Analyze queries, mutations, and subscriptions
         operation_type = info.operation.operation.value if info.operation else "unknown"
-        if operation_type != "query":
+        if operation_type not in ("query", "mutation", "subscription"):
             return next_resolver(root, info, **kwargs)
         if not self._should_limit_query(info):
             return next_resolver(root, info, **kwargs)
@@ -163,6 +163,7 @@ class QueryComplexityMiddleware(BaseMiddleware):
             schema=getattr(info, "schema", None),
             document=document,
             user=getattr(getattr(info, "context", None), "user", None),
+            variables=getattr(info, "variable_values", None),
             metrics=getattr(info.context, "_graphql_metrics", None),
         )
 
@@ -177,10 +178,10 @@ class QueryComplexityMiddleware(BaseMiddleware):
         )
 
     def _should_limit_query(self, info: Any) -> bool:
-        """Apply query limits only to queries explicitly listed in settings."""
+        """Apply limits globally unless limited_query_fields narrows scope."""
         selectors = self.limited_query_selectors()
         if not selectors:
-            return False
+            return True
 
         field_name = str(getattr(info, "field_name", "") or "").strip().lower()
         operation = getattr(info, "operation", None)
@@ -228,12 +229,25 @@ class RateLimitingMiddleware(BaseMiddleware):
         if not self._is_root_field(info):
             return next_resolver(root, info, **kwargs)
 
-        result = self.rate_limiter.check("graphql", request=info.context)
+        ctx = getattr(info, "context", None)
+        invocation_count = 1
+        if ctx is not None:
+            try:
+                invocation_count = (
+                    int(getattr(ctx, "_rail_graphql_root_invocations", 0)) + 1
+                )
+                setattr(ctx, "_rail_graphql_root_invocations", invocation_count)
+            except Exception:
+                invocation_count = 1
+
+        result = self.rate_limiter.check(
+            "graphql", request=ctx, deduplicate=(invocation_count == 1)
+        )
         if not result.allowed:
             raise PermissionError("Rate limit exceeded")
 
         if self._is_login_field(info):
-            login_result = self.rate_limiter.check("graphql_login", request=info.context)
+            login_result = self.rate_limiter.check("graphql_login", request=ctx)
             if not login_result.allowed:
                 raise PermissionError("Rate limit exceeded (login)")
 
@@ -249,6 +263,16 @@ class RateLimitingMiddleware(BaseMiddleware):
 
     @staticmethod
     def _is_login_field(info: Any) -> bool:
-        """Check if this is a login field."""
-        field_name = getattr(info, "field_name", "") or ""
-        return field_name.lower() == "login"
+        """Check if this is an authentication or MFA mutation field."""
+        field_name = (getattr(info, "field_name", "") or "").lower()
+        return field_name in {
+            "login",
+            "verifymfalogin",
+            "verify_mfa_login",
+            "verifymfasetup",
+            "verify_mfa_setup",
+            "disablemfa",
+            "disable_mfa",
+            "refreshtoken",
+            "refresh_token",
+        }

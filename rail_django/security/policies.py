@@ -233,7 +233,8 @@ class PolicyManager:
                     return False
             except Exception as exc:
                 logger.warning("Policy condition failed (%s): %s", policy.name, exc)
-                return False
+                # Unknown means refused: a broken DENY applies, a broken ALLOW does not.
+                return policy.effect == PolicyEffect.DENY
 
         return True
 

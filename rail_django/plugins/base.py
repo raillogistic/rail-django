@@ -2,7 +2,9 @@
 Base plugin architecture for GraphQL schema registry.
 """
 
+import importlib
 import logging
+import threading
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from typing import Any, Dict, List, Optional, Type
@@ -163,22 +165,24 @@ class PluginManager:
     def __init__(self):
         self._plugins: dict[str, BasePlugin] = {}
         self._loaded = False
+        self._lock = threading.Lock()
 
     def load_plugins(self) -> None:
         """Load plugins from Django settings."""
-        if self._loaded:
-            return
+        with self._lock:
+            if self._loaded:
+                return
 
-        plugin_configs = getattr(settings, 'GRAPHQL_SCHEMA_PLUGINS', {})
+            plugin_configs = getattr(settings, 'GRAPHQL_SCHEMA_PLUGINS', {})
 
-        for plugin_path, config in plugin_configs.items():
-            try:
-                self.load_plugin(plugin_path, config)
-            except Exception as e:
-                logger.error(f"Failed to load plugin '{plugin_path}': {e}")
+            for plugin_path, config in plugin_configs.items():
+                try:
+                    self.load_plugin(plugin_path, config)
+                except Exception as e:
+                    logger.error(f"Failed to load plugin '{plugin_path}': {e}")
 
-        self._loaded = True
-        logger.info(f"Loaded {len(self._plugins)} plugins")
+            self._loaded = True
+            logger.info(f"Loaded {len(self._plugins)} plugins")
 
     def load_plugin(self, plugin_path: str, config: dict[str, Any]) -> None:
         """
@@ -190,7 +194,7 @@ class PluginManager:
         """
         try:
             module_path, class_name = plugin_path.rsplit('.', 1)
-            module = __import__(module_path, fromlist=[class_name])
+            module = importlib.import_module(module_path)
             plugin_class = getattr(module, class_name)
 
             if not issubclass(plugin_class, BasePlugin):

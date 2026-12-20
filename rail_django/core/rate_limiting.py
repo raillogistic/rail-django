@@ -8,17 +8,21 @@ HTTP middleware, GraphQL middleware, and API views with consistent policies.
 from __future__ import annotations
 
 import logging
+import threading
+import time
 from dataclasses import dataclass
 from typing import Any, Iterable, Optional
 
 from django.conf import settings
 from django.core.cache import cache
 
-from ..utils.network import is_trusted_proxy
+from ..utils.network import get_client_ip as network_get_client_ip, get_trusted_proxies
 
 logger = logging.getLogger(__name__)
 
 _SUPPORTED_SCOPES = {"user", "ip", "user_or_ip", "user_ip", "global"}
+# One request can hold many login attempts (aliases, batches): count each of them.
+_PER_ATTEMPT_CONTEXTS = {"graphql_login"}
 _DEFAULT_RATE_LIMIT_CONFIG = {
     "enabled": True,
     "contexts": {
@@ -157,37 +161,15 @@ def _resolve_user(user: Any, request: Any) -> Optional[Any]:
 
 
 def _get_trusted_proxy_addresses() -> list[str]:
-    raw = getattr(settings, "RAIL_DJANGO_TRUSTED_PROXIES", [])
-    if raw is None:
-        return []
-    if isinstance(raw, (list, tuple, set)):
-        return [str(proxy).strip() for proxy in raw if str(proxy).strip()]
-    value = str(raw).strip()
-    return [value] if value else []
+    return get_trusted_proxies()
 
 
 def _get_client_ip(request: Any) -> Optional[str]:
-    if request is None or not hasattr(request, "META"):
-        return None
-    remote_addr = (request.META.get("REMOTE_ADDR", "") or "").strip()
-    forwarded = (request.META.get("HTTP_X_FORWARDED_FOR", "") or "").strip()
-    real_ip = (request.META.get("HTTP_X_REAL_IP", "") or "").strip()
-    trusted_proxies = _get_trusted_proxy_addresses()
-
-    if (
-        remote_addr
-        and forwarded
-        and trusted_proxies
-        and is_trusted_proxy(remote_addr, trusted_proxies)
-    ):
-        client_ip = forwarded.split(",", 1)[0].strip()
-        if client_ip:
-            return client_ip
-    if remote_addr:
-        return remote_addr
-    if real_ip:
-        return real_ip
-    return None
+    return network_get_client_ip(
+        request,
+        trusted_proxies=_get_trusted_proxy_addresses(),
+        default=None,
+    )
 
 
 def _build_identifier(scope: str, user: Optional[Any], ip: Optional[str]) -> Optional[str]:
@@ -221,29 +203,47 @@ def _build_identifier(scope: str, user: Optional[Any], ip: Optional[str]) -> Opt
     return None
 
 
-def _consume(cache_key: str, limit: int, window_seconds: int, cost: int) -> bool:
+_FAIL_CLOSED_CONTEXTS = {"graphql_login", "login", "auth"}
+_MEMORY_COUNTER_LOCK = threading.Lock()
+_MEMORY_COUNTERS: dict[str, tuple[int, float]] = {}
+
+
+def _consume(
+    cache_key: str,
+    limit: int,
+    window_seconds: int,
+    cost: int,
+    *,
+    fail_closed: bool = False,
+) -> bool:
+    cost_int = max(1, int(cost))
+    limit_int = int(limit)
+    window_int = max(1, int(window_seconds))
     try:
-        count = cache.get(cache_key)
+        cache.add(cache_key, 0, timeout=window_int)
+        try:
+            new_count = int(cache.incr(cache_key, cost_int))
+        except ValueError:
+            cache.add(cache_key, 0, timeout=window_int)
+            new_count = int(cache.incr(cache_key, cost_int))
+        return new_count <= limit_int
+    except NotImplementedError:
+        now = time.monotonic()
+        with _MEMORY_COUNTER_LOCK:
+            count, expires_at = _MEMORY_COUNTERS.get(cache_key, (0, 0.0))
+            if expires_at <= now:
+                count = 0
+                expires_at = now + window_int
+            new_count = count + cost_int
+            _MEMORY_COUNTERS[cache_key] = (new_count, expires_at)
+            return new_count <= limit_int
     except Exception as exc:
         logger.warning("Rate limit cache error for %s: %s", cache_key, exc)
-        return True
-
-    if count is None:
-        cache.add(cache_key, int(cost), timeout=window_seconds)
-        return True
-
-    if int(count) + int(cost) > int(limit):
-        return False
-
-    try:
-        cache.incr(cache_key, int(cost))
-    except Exception:
-        cache.set(cache_key, int(count) + int(cost), timeout=window_seconds)
-    return True
+        return not fail_closed
 
 
 def _mark_checked(request: Any, context: str) -> bool:
-    if request is None:
+    if request is None or context in _PER_ATTEMPT_CONTEXTS:
         return False
     try:
         checked = getattr(request, "_rail_rate_limit_checked", None)
@@ -295,11 +295,12 @@ class RateLimiter:
         user: Any = None,
         ip: Optional[str] = None,
         cost: int = 1,
+        deduplicate: bool = True,
     ) -> RateLimitResult:
         if not context or not self._context_enabled(context):
             return RateLimitResult(allowed=True, context=context)
 
-        if _mark_checked(request, context):
+        if deduplicate and _mark_checked(request, context):
             return RateLimitResult(allowed=True, context=context)
 
         rules = self.get_rules(context)
@@ -308,6 +309,7 @@ class RateLimiter:
 
         resolved_user = _resolve_user(user, request)
         resolved_ip = ip or _get_client_ip(request)
+        fail_closed = context in _FAIL_CLOSED_CONTEXTS
 
         for rule in rules:
             if not rule.enabled or rule.limit <= 0 or rule.window_seconds <= 0:
@@ -316,7 +318,13 @@ class RateLimiter:
             if not identifier:
                 continue
             cache_key = f"rail:rl:{context}:{rule.name}:{identifier}"
-            if not _consume(cache_key, rule.limit, rule.window_seconds, cost):
+            if not _consume(
+                cache_key,
+                rule.limit,
+                rule.window_seconds,
+                cost,
+                fail_closed=fail_closed,
+            ):
                 return RateLimitResult(
                     allowed=False,
                     retry_after=rule.window_seconds,

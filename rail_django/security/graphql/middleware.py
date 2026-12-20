@@ -84,6 +84,7 @@ def create_security_middleware(config: SecurityConfig = None):
                 raise
             except Exception as e:
                 logger.error(f"Erreur d'analyse de sécurité: {e}")
+                raise GraphQLError("Requête bloquée: erreur lors de l'analyse de sécurité")
 
         return next_middleware(root, info, **args)
 

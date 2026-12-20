@@ -6,6 +6,8 @@ This module provides Excel export functionality as a mixin class.
 import io
 from typing import Any, Callable, List, Optional, Union
 
+from rail_django.utils.sanitization import keep_xlsx_text
+
 from ..exceptions import ExportError
 
 # Optional Excel support
@@ -23,7 +25,20 @@ except ImportError:
 class ExcelExportMixin:
     """Mixin providing Excel export functionality."""
 
-    def export_to_excel(
+    def export_to_excel(self, *args: Any, **kwargs: Any) -> bytes:
+        """Export model data to Excel; see ``_write_excel`` for the arguments.
+
+        Formula-like values are stored as text cells instead of getting the
+        apostrophe CSV files need, so turn the formatter's escaping off meanwhile.
+        """
+        escape_formulas = self._formatter.sanitize_formulas
+        self._formatter.sanitize_formulas = False
+        try:
+            return self._write_excel(*args, escape_formulas=escape_formulas, **kwargs)
+        finally:
+            self._formatter.sanitize_formulas = escape_formulas
+
+    def _write_excel(
         self,
         fields: list[Union[str, dict[str, str]]],
         variables: Optional[dict[str, Any]] = None,
@@ -36,6 +51,7 @@ class ExcelExportMixin:
         presets: Optional[List[str]] = None,
         distinct_on: Optional[List[str]] = None,
         group_by: Optional[str] = None,
+        escape_formulas: bool = True,
     ) -> bytes:
         """Export model data to Excel format with professional styling.
 
@@ -63,6 +79,7 @@ class ExcelExportMixin:
                 "Install with: pip install openpyxl"
             )
 
+        text_cell = keep_xlsx_text if escape_formulas else (lambda cell: cell)
         group_by_accessor = self.validate_group_by(
             group_by, export_settings=self.export_settings
         )
@@ -150,11 +167,11 @@ class ExcelExportMixin:
             )
 
         # Write headers - first column is "#" for row numbers
-        headers = ["#"] + [parsed_field["title"] for parsed_field in parsed_fields]
+        headers = ["#"] + [str(parsed_field["title"]) for parsed_field in parsed_fields]
         if write_only:
             header_row = []
             for header in headers:
-                cell = WriteOnlyCell(worksheet, value=header)
+                cell = text_cell(WriteOnlyCell(worksheet, value=header))
                 cell.font = header_font
                 cell.fill = header_fill
                 cell.alignment = header_alignment
@@ -163,7 +180,7 @@ class ExcelExportMixin:
             worksheet.append(header_row)
         else:
             for col_num, header in enumerate(headers, 1):
-                cell = worksheet.cell(row=1, column=col_num, value=header)
+                cell = text_cell(worksheet.cell(row=1, column=col_num, value=header))
                 cell.font = header_font
                 cell.fill = header_fill
                 cell.alignment = header_alignment
@@ -204,7 +221,7 @@ class ExcelExportMixin:
                 row = []
                 for col_index in range(len(headers)):
                     value = title if col_index == 0 else ""
-                    cell = WriteOnlyCell(worksheet, value=value)
+                    cell = text_cell(WriteOnlyCell(worksheet, value=value))
                     cell.font = group_font
                     cell.fill = fill
                     cell.alignment = group_alignment
@@ -215,7 +232,9 @@ class ExcelExportMixin:
                 end_col = len(headers)
                 for col_num in range(1, end_col + 1):
                     value = title if col_num == 1 else ""
-                    cell = worksheet.cell(row=sheet_row, column=col_num, value=value)
+                    cell = text_cell(
+                        worksheet.cell(row=sheet_row, column=col_num, value=value)
+                    )
                     cell.font = group_font
                     cell.fill = fill
                     cell.alignment = group_alignment
@@ -236,7 +255,7 @@ class ExcelExportMixin:
                 for col_idx, parsed_field in enumerate(parsed_fields):
                     accessor = parsed_field["accessor"]
                     value = self.get_field_value(instance, accessor)
-                    cell = WriteOnlyCell(worksheet, value=value)
+                    cell = text_cell(WriteOnlyCell(worksheet, value=value))
                     cell._style = row_style
                     row.append(cell)
                     val_len = len(str(value)) if value else 0
@@ -249,7 +268,9 @@ class ExcelExportMixin:
                 for col_num, parsed_field in enumerate(parsed_fields, 2):
                     accessor = parsed_field["accessor"]
                     value = self.get_field_value(instance, accessor)
-                    cell = worksheet.cell(row=sheet_row, column=col_num, value=value)
+                    cell = text_cell(
+                        worksheet.cell(row=sheet_row, column=col_num, value=value)
+                    )
                     cell._style = row_style
                     val_len = len(str(value)) if value else 0
                     if val_len > column_widths[col_num - 1]:
@@ -264,6 +285,8 @@ class ExcelExportMixin:
         chunk_size = int(self.export_settings.get("csv_chunk_size", 1000) or 1000)
 
         if group_by_accessor:
+            # Groups keep the queryset order (the user's sort): no re-sort here,
+            # which would also fail on the sliced row-limit queryset.
             groups: list[dict[str, Any]] = []
             group_index: dict[str, int] = {}
             for instance in queryset.iterator(chunk_size=chunk_size):
@@ -273,10 +296,9 @@ class ExcelExportMixin:
                     if group_value not in (None, "")
                     else "Non renseigne"
                 )
-                group_key = group_label
-                index = group_index.get(group_key)
+                index = group_index.get(group_label)
                 if index is None:
-                    group_index[group_key] = len(groups)
+                    group_index[group_label] = len(groups)
                     groups.append({"label": group_label, "rows": [instance]})
                 else:
                     groups[index]["rows"].append(instance)
