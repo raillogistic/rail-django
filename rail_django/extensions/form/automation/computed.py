@@ -5,11 +5,21 @@ Computed field utilities for Form API.
 from __future__ import annotations
 
 import ast
+from decimal import Decimal
 import re
 from typing import Any, Dict
 
 
 _TEMPLATE_PATTERN = re.compile(r"{{\s*([a-zA-Z0-9_.]+)\s*}}")
+_MAX_EXPR_LENGTH = 512
+_MAX_AST_NODES = 64
+_MAX_POW_EXPONENT = 100
+_MAX_POW_BASE = 1_000_000
+_MAX_STRING_LENGTH = 10_000
+
+
+def _is_numeric(value: Any) -> bool:
+    return isinstance(value, (int, float, Decimal)) and not isinstance(value, bool)
 
 
 def _resolve_path(values: Dict[str, Any], path: str | None) -> Any:
@@ -45,10 +55,15 @@ def _evaluate_ast(node: ast.AST, values: Dict[str, Any]) -> Any:
         left = _evaluate_ast(node.left, values)
         right = _evaluate_ast(node.right, values)
         if isinstance(node.op, ast.Add):
+            if isinstance(left, str) and isinstance(right, str):
+                if len(left) + len(right) > _MAX_STRING_LENGTH:
+                    raise ValueError("Computed string exceeds maximum length")
             return left + right
         if isinstance(node.op, ast.Sub):
             return left - right
         if isinstance(node.op, ast.Mult):
+            if not (_is_numeric(left) and _is_numeric(right)):
+                raise ValueError("Multiplication requires numeric operands")
             return left * right
         if isinstance(node.op, ast.Div):
             return left / right
@@ -57,6 +72,12 @@ def _evaluate_ast(node: ast.AST, values: Dict[str, Any]) -> Any:
         if isinstance(node.op, ast.Mod):
             return left % right
         if isinstance(node.op, ast.Pow):
+            if not (_is_numeric(left) and _is_numeric(right)):
+                raise ValueError("Exponentiation requires numeric operands")
+            if abs(right) > _MAX_POW_EXPONENT or abs(left) > _MAX_POW_BASE:
+                raise ValueError("Exponentiation exceeds safe bounds")
+            if left == 0 and right < 0:
+                raise ValueError("Zero cannot be raised to a negative power")
             return left**right
         raise ValueError("Unsupported binary operator")
     if isinstance(node, ast.BoolOp):
@@ -107,8 +128,12 @@ def compute_field(expression: str, values: Dict[str, Any]) -> Any:
         ).strip()
 
     # Safe subset evaluator for arithmetic and comparison expressions.
+    if len(expr) > _MAX_EXPR_LENGTH:
+        return None
     try:
         parsed = ast.parse(expr, mode="eval")
+        if sum(1 for _ in ast.walk(parsed)) > _MAX_AST_NODES:
+            raise ValueError("Expression complexity exceeds safe bounds")
         return _evaluate_ast(parsed, values)
     except Exception:
         return None

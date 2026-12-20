@@ -172,22 +172,79 @@ class RefreshTokenStore:
             family_id: The unique identifier for the token family.
             ttl: Time-to-live for the revocation marker.
         """
+        owner_id = self.get_family_owner(family_id)
         self._cache_set(self._revoked_key(family_id), True, ttl)
+        if owner_id is not None:
+            families_key = f"jwt:user:families:{owner_id}"
+            existing = self._cache_get(families_key)
+            if isinstance(existing, dict) and family_id in existing:
+                updated = {k: v for k, v in existing.items() if k != family_id}
+                self._cache_set(families_key, updated, ttl)
 
     def revoke_user(self, user_id: Any, ttl: Optional[int]) -> None:
         """Reject every token issued to the user until now."""
         self._cache_set(f"jwt:user:revoked:{user_id}", time.time(), ttl)
+        self._cache_set(f"jwt:user:families:{user_id}", {}, ttl)
 
     def user_revoked_at(self, user_id: Any) -> Optional[float]:
         """Return when the user's sessions were last revoked, if ever."""
         return self._cache_get(f"jwt:user:revoked:{user_id}")
 
     def register_family(
-        self, family_id: str, user_id: Any, ttl: Optional[int]
+        self,
+        family_id: str,
+        user_id: Any,
+        ttl: Optional[int],
+        metadata: Optional[dict[str, Any]] = None,
     ) -> None:
-        """Persist session family ownership so session revocation can verify caller."""
+        """Persist session family ownership and index it for active session listing."""
         if family_id and user_id is not None:
             self._cache_set(f"jwt:family:owner:{family_id}", str(user_id), ttl)
+            families_key = f"jwt:user:families:{user_id}"
+            existing = self._cache_get(families_key)
+            entries: dict[str, Any] = dict(existing) if isinstance(existing, dict) else {}
+            now_ts = time.time()
+            prior = entries.get(family_id) if isinstance(entries.get(family_id), dict) else {}
+            meta = metadata or {}
+            entries[family_id] = {
+                "id": family_id,
+                "created_at": prior.get("created_at") or meta.get("created_at") or now_ts,
+                "last_activity": now_ts,
+                "expires_at": now_ts + ttl if ttl and ttl > 0 else None,
+                "ip_address": meta.get("ip_address") or prior.get("ip_address") or "",
+                "user_agent": meta.get("user_agent") or prior.get("user_agent") or "",
+            }
+            self._cache_set(families_key, entries, ttl)
+
+    def get_user_families(self, user_id: Any) -> list[dict[str, Any]]:
+        """Return active, non-revoked session families for the given user."""
+        if user_id is None:
+            return []
+        families_key = f"jwt:user:families:{user_id}"
+        existing = self._cache_get(families_key)
+        if not isinstance(existing, dict):
+            return []
+        now_ts = time.time()
+        revoked_at = self.user_revoked_at(user_id)
+        active: list[dict[str, Any]] = []
+        kept: dict[str, Any] = {}
+        for family_id, info in existing.items():
+            if not isinstance(info, dict):
+                continue
+            expires_at = info.get("expires_at")
+            created_at = info.get("created_at") or 0
+            if expires_at is not None and expires_at <= now_ts:
+                continue
+            if self.is_family_revoked(family_id):
+                continue
+            if revoked_at is not None and created_at <= revoked_at:
+                continue
+            kept[family_id] = info
+            active.append({"id": family_id, **info})
+        if len(kept) != len(existing):
+            self._cache_set(families_key, kept, None)
+        active.sort(key=lambda item: float(item.get("last_activity") or 0), reverse=True)
+        return active
 
     def get_family_owner(self, family_id: str) -> Optional[str]:
         """Return the user ID owning the session family, or None if unknown/expired."""

@@ -125,6 +125,21 @@ def _get_safe_settings_type():
     return _get_user_settings_type() or DummySettingsType
 
 
+class UserSessionType(graphene.ObjectType):
+    """Active session family exposed to the authenticated user."""
+
+    id = graphene.String(required=True)
+    ip_address = graphene.String()
+    user_agent = graphene.String()
+    last_activity = graphene.DateTime()
+    created_at = graphene.DateTime()
+    is_current = graphene.Boolean(required=True)
+    location = graphene.String()
+    device_type = graphene.String()
+    browser = graphene.String()
+    os = graphene.String()
+
+
 def _build_auth_user_type_fields():
     """Return auth-specific fields/resolvers layered onto a user GraphQL type."""
 
@@ -143,6 +158,9 @@ def _build_auth_user_type_fields():
         "settings": graphene.Field(
             lambda: _get_safe_settings_type(),
             description="Preferences d'interface utilisateur",
+        ),
+        "mfa_enabled": graphene.Boolean(
+            description="Indique si l'authentification multi-facteurs est active"
         ),
     }
 
@@ -168,10 +186,21 @@ def _build_auth_user_type_fields():
         except Exception:
             return None
 
+    def resolve_mfa_enabled(self, info):
+        """Resolve whether the user has at least one active MFA device."""
+        try:
+            manager = getattr(self, "mfa_devices", None)
+            if manager is None:
+                return False
+            return bool(manager.filter(is_active=True).exists())
+        except Exception:
+            return False
+
     type_attrs["resolve_permissions"] = resolve_permissions
     type_attrs["resolve_roles"] = resolve_roles
     type_attrs["resolve_model_permissions"] = resolve_model_permissions
     type_attrs["resolve_settings"] = resolve_settings
+    type_attrs["resolve_mfa_enabled"] = resolve_mfa_enabled
     return type_attrs
 
 
@@ -355,6 +384,10 @@ class MeQuery(graphene.ObjectType):
         lambda: UserType(),
         description="Alias de `me` pour les tests d'integration",
     )
+    my_sessions = graphene.List(
+        UserSessionType,
+        description="Sessions actives de l'utilisateur connecte",
+    )
 
     def resolve_me(self, info):
         """
@@ -388,3 +421,46 @@ class MeQuery(graphene.ObjectType):
     def resolve_viewer(self, info):
         """Return the authenticated user through a stable integration-test alias."""
         return self.resolve_me(info)
+
+    def resolve_my_sessions(self, info):
+        """Return active session families belonging to the authenticated user."""
+        user = self.resolve_me(info)
+        if not user or not getattr(user, "is_authenticated", False):
+            return []
+
+        from datetime import datetime, timezone as dt_timezone
+        from .jwt import get_refresh_token_store
+
+        jwt_payload = getattr(info.context, "jwt_payload", None) or {}
+        current_family = jwt_payload.get("family") or jwt_payload.get("sid")
+        store = get_refresh_token_store()
+        raw_sessions = store.get_user_families(user.pk)
+        results = []
+        for entry in raw_sessions:
+            created_ts = entry.get("created_at")
+            last_ts = entry.get("last_activity")
+            results.append(
+                UserSessionType(
+                    id=str(entry.get("id") or ""),
+                    ip_address=entry.get("ip_address") or "",
+                    user_agent=entry.get("user_agent") or "",
+                    created_at=(
+                        datetime.fromtimestamp(float(created_ts), tz=dt_timezone.utc)
+                        if created_ts
+                        else None
+                    ),
+                    last_activity=(
+                        datetime.fromtimestamp(float(last_ts), tz=dt_timezone.utc)
+                        if last_ts
+                        else None
+                    ),
+                    is_current=bool(
+                        current_family and str(entry.get("id")) == str(current_family)
+                    ),
+                    location="",
+                    device_type="",
+                    browser="",
+                    os="",
+                )
+            )
+        return results

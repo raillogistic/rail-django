@@ -70,9 +70,12 @@ class BaseAPIView(View):
                 response["Access-Control-Allow-Origin"] = "*"
             elif origin and origin in allowed_origins:
                 response["Access-Control-Allow-Origin"] = origin
+                response["Access-Control-Allow-Credentials"] = "true"
                 response["Vary"] = "Origin"
             response["Access-Control-Allow-Methods"] = "GET, POST, PUT, DELETE, OPTIONS"
-            response["Access-Control-Allow-Headers"] = "Content-Type, Authorization"
+            response["Access-Control-Allow-Headers"] = (
+                "Content-Type, Authorization, X-CSRFToken, X-Requested-With, X-Tenant-ID"
+            )
 
         self._audit_request(request, response, path_params=kwargs)
         return response
@@ -86,22 +89,54 @@ class BaseAPIView(View):
         return None
 
     def _authenticate_request(self, request: HttpRequest) -> Optional[JsonResponse]:
-        """Authenticate request using JWT access tokens."""
+        """Authenticate request using JWT access tokens (header or cookie fallback)."""
         user = getattr(request, "user", None)
         if user and getattr(user, "is_authenticated", False):
             return None
+
         auth_header = request.META.get("HTTP_AUTHORIZATION", "")
-        if not auth_header: return self.error_response("Authentication required", status=401)
-        if not (auth_header.startswith("Bearer ") or auth_header.startswith("Token ")): return self.error_response("Invalid authorization header", status=401)
-        parts = auth_header.split(" ", 1)
-        if len(parts) != 2 or not parts[1]: return self.error_response("Invalid token format", status=401)
-        token = parts[1]
+        token = None
+        auth_method = "header_token"
+
+        if auth_header:
+            if not (auth_header.startswith("Bearer ") or auth_header.startswith("Token ")):
+                return self.error_response("Invalid authorization header", status=401)
+            parts = auth_header.split(" ", 1)
+            if len(parts) != 2 or not parts[1]:
+                return self.error_response("Invalid token format", status=401)
+            token = parts[1]
+        elif getattr(settings, "JWT_ALLOW_COOKIE_AUTH", True):
+            cookie_name = getattr(settings, "JWT_AUTH_COOKIE", "jwt")
+            cookie_token = request.COOKIES.get(cookie_name)
+            if cookie_token:
+                enforce_csrf = getattr(
+                    settings, "JWT_ENFORCE_CSRF", not getattr(settings, "DEBUG", False)
+                )
+                if (
+                    enforce_csrf
+                    and request.method not in ("GET", "HEAD", "OPTIONS", "TRACE")
+                ):
+                    from rail_django.utils.csrf import validate_csrf_request
+
+                    if not validate_csrf_request(request):
+                        return self.error_response(
+                            "CSRF verification failed",
+                            status=403,
+                            details={"code": "CSRF_FAILED"},
+                        )
+                token = cookie_token
+                auth_method = "cookie_token"
+
+        if not token:
+            return self.error_response("Authentication required", status=401)
+
         try:
             from rail_django.extensions.auth import JWTManager
             session = JWTManager.authenticate(token)
-            if not session: return self.error_response("Invalid or expired token", status=401)
+            if not session:
+                return self.error_response("Invalid or expired token", status=401)
             request.user, request.jwt_payload = session
-            request.auth_method = "header_token"
+            request.auth_method = auth_method
             return None
         except Exception as exc:
             logger.warning("API authentication failed: %s", exc)

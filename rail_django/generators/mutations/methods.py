@@ -165,6 +165,14 @@ def _normalize_method_payload(payload: Any) -> Any:
     return payload
 
 
+def _pascal_case_method_name(method_name: str) -> str:
+    """Convert snake_case or mixed method name into PascalCase without underscores."""
+    parts = [part for part in str(method_name or "").split("_") if part]
+    if not parts:
+        return ""
+    return "".join(part[:1].upper() + part[1:] for part in parts)
+
+
 def convert_method_to_mutation(
     self,
     model: type[models.Model],
@@ -215,7 +223,7 @@ def convert_method_to_mutation(
 
         input_type = (
             type(
-                f"{model_name}{method_name.title()}Input",
+                f"{model_name}{_pascal_case_method_name(method_name)}Input",
                 (graphene.InputObjectType,),
                 input_fields,
             )
@@ -455,7 +463,7 @@ def generate_method_mutation(
 
         input_type = (
             type(
-                f"{model_name}{method_name.title()}Input",
+                f"{model_name}{_pascal_case_method_name(method_name)}Input",
                 (graphene.InputObjectType,),
                 input_fields,
             )

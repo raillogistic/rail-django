@@ -53,6 +53,9 @@ class SavedFilter(models.Model):
                 "is_shared": {"lookups": ["eq"]},
             }
         )
+        resolvers = RailGraphQLMeta.Resolvers(
+            queries={"list": "resolve_visible_filters"},
+        )
         access = RailGraphQLMeta.AccessControl(
             operations={
                 "create": RailGraphQLMeta.OperationGuard(require_authentication=True),
@@ -64,14 +67,31 @@ class SavedFilter(models.Model):
         )
 
     @staticmethod
+    def resolve_visible_filters(queryset, info, **kwargs):
+        user = getattr(getattr(info, "context", None), "user", None)
+        if not user or not getattr(user, "is_authenticated", False):
+            return queryset.none()
+        if getattr(user, "is_superuser", False):
+            return queryset
+        return queryset.filter(models.Q(created_by=user) | models.Q(is_shared=True))
+
+    @staticmethod
     def is_owner(user, operation, info, instance, model):
-        if not user or not user.is_authenticated:
+        if not user or not getattr(user, "is_authenticated", False):
+            return False
+        if getattr(user, "is_superuser", False):
+            return True
+        if instance is None:
             return False
         return instance.created_by_id == user.id
 
     @staticmethod
     def can_view(user, operation, info, instance, model):
-        if not user or not user.is_authenticated:
+        if not user or not getattr(user, "is_authenticated", False):
+            return False
+        if getattr(user, "is_superuser", False):
+            return True
+        if instance is None:
             return False
         if instance.is_shared:
             return True

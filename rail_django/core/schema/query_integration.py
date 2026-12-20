@@ -69,6 +69,15 @@ class QueryIntegrationMixin:
                 f"schema '{self.schema_name}': {e}"
             )
 
+        try:
+            from ...extensions.mfa import MFAQueries
+
+            security_query_classes.append(MFAQueries)
+        except ImportError as e:
+            logger.info(
+                f"MFAQueries not available for schema '{self.schema_name}': {e}"
+            )
+
         # Merge security queries and bind their resolvers to the root Query
         for query_class in security_query_classes:
             query_instance = query_class()

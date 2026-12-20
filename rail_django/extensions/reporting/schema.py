@@ -78,11 +78,21 @@ class ReportingExportJobCreate(graphene.Mutation):
             )
             if job.status == ReportingExportJob.ExportStatus.FAILED:
                 return _failure(Exception(job.error_message or "Echec de l'export."))
+            file_url = None
+            if job.file:
+                from django.urls import NoReverseMatch, reverse
+
+                try:
+                    file_url = reverse(
+                        "schema_api:protected-media", args=[job.file.name]
+                    )
+                except NoReverseMatch:
+                    file_url = job.file.url
             return _success(
                 {
                     "jobId": str(job.pk),
                     "status": job.status,
-                    "fileUrl": job.file.url if job.file else None,
+                    "fileUrl": file_url,
                     "fileName": job.file.name.rsplit("/", 1)[-1] if job.file else None,
                     "error": job.error_message or None,
                 }
