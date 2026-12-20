@@ -249,7 +249,7 @@ APPEND_SLASH = True
 AUDIT_STORE_IN_DATABASE = True
 
 # Security Event Bus
-SECURITY_EVENT_ASYNC = True  # Process events in background thread
+SECURITY_EVENT_ASYNC = not IS_TESTING  # Keep async at runtime; avoid SQLite table locks from daemon thread in tests
 SECURITY_METRICS_ENABLED = False  # Enable Prometheus metrics sink
 
 # Audit Storage
