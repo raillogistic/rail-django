@@ -66,6 +66,28 @@ class UserProfile(models.Model):
         return f"Profile for {self.user.username}"
 
 
+from rail_django.generators.pipeline.base import OperationFilteredStep
+
+
+class _BindCurrentUserSettingsStep(OperationFilteredStep):
+    """Bind UserSettings.user strictly from the authenticated request user on create."""
+
+    order = 49
+    name = "bind_current_user"
+    allowed_operations = ("create",)
+
+    def execute(self, ctx):
+        user = getattr(ctx, "user", None)
+        if user and getattr(user, "is_authenticated", False):
+            user_id = getattr(user, "id", None) or getattr(user, "pk", None)
+            if user_id is not None:
+                data = dict(ctx.input_data or {})
+                data.pop("user", None)
+                data["user_id"] = user_id
+                ctx.input_data = data
+        return ctx
+
+
 class UserSettings(models.Model):
     """
     User settings model with OneToOne relationship to User.
@@ -147,7 +169,8 @@ class UserSettings(models.Model):
             ],
         )
         pipeline = GraphQLMetaBase.Pipeline(
-            skip_steps=["model_permission", "abac_permission"]
+            skip_steps=["model_permission", "abac_permission"],
+            create_steps=[_BindCurrentUserSettingsStep],
         )
 
     def __str__(self) -> str:

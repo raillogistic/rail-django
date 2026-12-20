@@ -319,6 +319,17 @@ class RelationExtractorMixin:
         def _enabled(attr: str, default_value: bool = True) -> bool:
             if cfg is None:
                 return default_value
+            if graphql_meta is not None and hasattr(graphql_meta, "is_operation_allowed"):
+                style = getattr(cfg, "style", "unified")
+                if str(style).lower() == "id_only" and attr in {"create", "update"}:
+                    return False
+                op_cfg = getattr(cfg, attr, None)
+                if op_cfg is None:
+                    return default_value
+                return bool(graphql_meta.is_operation_allowed(field_name, attr))
+            style = getattr(cfg, "style", "unified")
+            if str(style).lower() == "id_only" and attr in {"create", "update"}:
+                return False
             op_cfg = getattr(cfg, attr, None)
             return bool(getattr(op_cfg, "enabled", default_value))
 

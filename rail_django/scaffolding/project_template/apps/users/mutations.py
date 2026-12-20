@@ -27,6 +27,11 @@ class SimplePayload(graphene.ObjectType):
     errors = graphene.List(graphene.String)
 
 
+class ChangePasswordPayload(SimplePayload):
+    token = graphene.String()
+    refresh_token = graphene.String()
+
+
 class UpsertUserTableConfigPayload(graphene.ObjectType):
     ok = graphene.Boolean(required=True)
     errors = graphene.List(graphene.String)
@@ -121,27 +126,43 @@ class ChangePasswordMutation(graphene.Mutation):
         old_password = graphene.String(required=True)
         new_password = graphene.String(required=True)
 
-    Output = SimplePayload
+    Output = ChangePasswordPayload
 
     def mutate(self, info, old_password, new_password):
         user = info.context.user
         if not user or not user.is_authenticated:
-            return SimplePayload(ok=False, errors=["Vous devez être connecté."])
+            return ChangePasswordPayload(ok=False, errors=["Vous devez être connecté."])
 
         if not user.check_password(old_password):
-            return SimplePayload(
+            return ChangePasswordPayload(
                 ok=False, errors=["L'ancien mot de passe est incorrect."]
             )
 
         try:
             validate_password(new_password, user)
         except ValidationError as e:
-            return SimplePayload(ok=False, errors=e.messages)
+            return ChangePasswordPayload(ok=False, errors=e.messages)
 
         user.set_password(new_password)
         user.save()
 
-        return SimplePayload(ok=True, errors=[])
+        # Re-issue tokens immediately because changing the password rotates the JWT pwd stamp.
+        from rail_django.extensions.auth.cookies import set_auth_cookies
+        from rail_django.extensions.auth.jwt import JWTManager
+
+        token_data = JWTManager.generate_token(user)
+        set_auth_cookies(
+            info.context,
+            access_token=token_data.get("token"),
+            refresh_token=token_data.get("refresh_token"),
+        )
+
+        return ChangePasswordPayload(
+            ok=True,
+            errors=[],
+            token=token_data.get("token"),
+            refresh_token=None,
+        )
 
 
 class RequestPasswordResetMutation(graphene.Mutation):

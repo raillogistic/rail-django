@@ -137,11 +137,15 @@ def settings_operations():
         create_roles=USER_MANAGER_ROLES,
         delete_roles=USER_MANAGER_ROLES,
         extra={
+            "create": GraphQLMeta.OperationGuard(
+                require_authentication=True,
+                deny_message="Authentication required to create UserSettings.",
+            ),
             "update": GraphQLMeta.OperationGuard(
                 roles=USER_MANAGER_ROLES,
                 condition=can_update_own_settings,
                 match="any",
                 deny_message="Operation 'update' is not permitted on UserSettings.",
-            )
+            ),
         },
     )

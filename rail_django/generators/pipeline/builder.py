@@ -133,6 +133,30 @@ class PipelineBuilder:
             return steps
         return [s for s in steps if s.name not in self._skip_steps]
 
+    def _resolve_model_steps(
+        self,
+        model: type["models.Model"],
+        operation_attr: str,
+    ) -> List[MutationStep]:
+        """Resolve per-model extra pipeline steps declared on GraphQLMeta.pipeline."""
+        from ...core.meta import get_model_graphql_meta
+
+        try:
+            graphql_meta = get_model_graphql_meta(model)
+        except Exception:
+            return []
+        pipeline_config = getattr(graphql_meta, "pipeline_config", None)
+        if pipeline_config is None:
+            return []
+        raw_steps = [
+            *(getattr(pipeline_config, "extra_steps", None) or []),
+            *(getattr(pipeline_config, operation_attr, None) or []),
+        ]
+        resolved: List[MutationStep] = []
+        for entry in raw_steps:
+            resolved.append(entry() if isinstance(entry, type) else entry)
+        return resolved
+
     def build_create_pipeline(
         self,
         model: type["models.Model"],
@@ -169,6 +193,7 @@ class PipelineBuilder:
             CreateExecutionStep(nested_handler),
             AuditStep(),
             *self._custom_steps,
+            *self._resolve_model_steps(model, "create_steps"),
         ]
         return MutationPipeline(self._filter_steps(steps))
 
@@ -209,6 +234,7 @@ class PipelineBuilder:
             UpdateExecutionStep(nested_handler),
             AuditStep(),
             *self._custom_steps,
+            *self._resolve_model_steps(model, "update_steps"),
         ]
         return MutationPipeline(self._filter_steps(steps))
 
@@ -236,6 +262,7 @@ class PipelineBuilder:
             DeleteExecutionStep(),
             AuditStep(),
             *self._custom_steps,
+            *self._resolve_model_steps(model, "delete_steps"),
         ]
         return MutationPipeline(self._filter_steps(steps))
 

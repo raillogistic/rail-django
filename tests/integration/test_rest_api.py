@@ -553,7 +553,8 @@ class CORSTest(SchemaAPITestCase):
             response["Access-Control-Allow-Methods"], "GET, POST, PUT, DELETE, OPTIONS"
         )
         self.assertEqual(
-            response["Access-Control-Allow-Headers"], "Content-Type, Authorization"
+            response["Access-Control-Allow-Headers"],
+            "Content-Type, Authorization, X-CSRFToken, X-Requested-With, X-Tenant-ID",
         )
 
     def test_options_request(self):

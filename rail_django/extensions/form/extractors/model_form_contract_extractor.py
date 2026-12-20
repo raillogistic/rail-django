@@ -255,11 +255,13 @@ class ModelFormContractExtractor(FormConfigExtractor):
             )
             editable = field.get("editable")
             is_non_editable = editable is not None and not bool(editable)
+            is_masked = visibility in {"MASKED", "REDACTED"}
             read_only = bool(
                 field.get("read_only", False)
                 or is_non_editable
                 or is_primary_key
                 or is_view_mode
+                or is_masked
             )
             raw_constraints = field.get("constraints") or {}
             constraints = (
