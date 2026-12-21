@@ -2,6 +2,10 @@ name: CI
 
 on:
   push:
+    # main/master already invoke ci.yml via tag-release.yml; avoid duplicate runs.
+    branches-ignore:
+      - main
+      - master
   pull_request:
   workflow_call:
   workflow_dispatch:

@@ -47,6 +47,16 @@ def _normalize_client_ip(raw_ip: str | None) -> str | None:
         return None
 
 
+def _bulk_create_isolated(audit_model, batch_to_flush: list) -> None:
+    """Use a savepoint when writing inside an outer transaction without touching DB for mocks."""
+    db_alias = getattr(getattr(audit_model, "objects", None), "db", None)
+    if isinstance(db_alias, str) and transaction.get_connection(db_alias).in_atomic_block:
+        with transaction.atomic(using=db_alias):
+            audit_model.objects.bulk_create(batch_to_flush)
+        return
+    audit_model.objects.bulk_create(batch_to_flush)
+
+
 class DatabaseSink(EventSink):
     """Writes events to the AuditEventModel."""
 
@@ -100,8 +110,7 @@ class DatabaseSink(EventSink):
                     self._buffer = []
             if batch_to_flush:
                 # Isolate sink writes in a savepoint so audit errors never roll back a mutation.
-                with transaction.atomic():
-                    AuditEvent.objects.bulk_create(batch_to_flush)
+                _bulk_create_isolated(AuditEvent, batch_to_flush)
         except Exception as e:
             logger.error(f"Failed to write event to database: {e}")
 
@@ -115,8 +124,7 @@ class DatabaseSink(EventSink):
             self._buffer = []
         try:
             AuditEvent = get_audit_event_model()
-            with transaction.atomic():
-                AuditEvent.objects.bulk_create(batch_to_flush)
+            _bulk_create_isolated(AuditEvent, batch_to_flush)
         except Exception as e:
             logger.error(f"Failed to flush buffered audit events: {e}")
 
