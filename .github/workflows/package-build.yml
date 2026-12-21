@@ -1,8 +1,8 @@
 name: Package Build
 
+# Push/PR builds run first inside ci.yml (build -> tests). Keep manual dispatch here.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   build:

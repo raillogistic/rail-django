@@ -1,7 +1,10 @@
 import ipaddress
+import json
 import logging
 import threading
 from typing import TYPE_CHECKING
+from django.core.serializers.json import DjangoJSONEncoder
+from django.db import transaction
 from .base import EventSink
 
 if TYPE_CHECKING:
@@ -57,6 +60,23 @@ class DatabaseSink(EventSink):
 
         try:
             AuditEvent = get_audit_event_model()
+            additional_data = json.loads(
+                json.dumps(
+                    {
+                        "correlation_id": event.correlation_id,
+                        "outcome": event.outcome.value,
+                        "action": event.action,
+                        "resource": event.resource.to_dict() if event.resource else None,
+                        "operation_name": event.operation_name,
+                        "operation_type": event.operation_type,
+                        "schema_name": event.schema_name,
+                        "context": event.context,
+                        "risk_score": event.risk_score,
+                    },
+                    cls=DjangoJSONEncoder,
+                    default=str,
+                )
+            )
             record = AuditEvent(
                 event_type=event.event_type.value,
                 severity=event.severity.value,
@@ -67,17 +87,7 @@ class DatabaseSink(EventSink):
                 timestamp=event.timestamp,
                 request_path=event.request_path,
                 request_method=event.request_method,
-                additional_data={
-                    "correlation_id": event.correlation_id,
-                    "outcome": event.outcome.value,
-                    "action": event.action,
-                    "resource": event.resource.to_dict() if event.resource else None,
-                    "operation_name": event.operation_name,
-                    "operation_type": event.operation_type,
-                    "schema_name": event.schema_name,
-                    "context": event.context,
-                    "risk_score": event.risk_score,
-                },
+                additional_data=additional_data,
                 session_id=event.session_id,
                 success=event.outcome.value == "success",
                 error_message=event.error_message,
@@ -89,7 +99,9 @@ class DatabaseSink(EventSink):
                     batch_to_flush = self._buffer
                     self._buffer = []
             if batch_to_flush:
-                AuditEvent.objects.bulk_create(batch_to_flush)
+                # Isolate sink writes in a savepoint so audit errors never roll back a mutation.
+                with transaction.atomic():
+                    AuditEvent.objects.bulk_create(batch_to_flush)
         except Exception as e:
             logger.error(f"Failed to write event to database: {e}")
 
@@ -103,7 +115,8 @@ class DatabaseSink(EventSink):
             self._buffer = []
         try:
             AuditEvent = get_audit_event_model()
-            AuditEvent.objects.bulk_create(batch_to_flush)
+            with transaction.atomic():
+                AuditEvent.objects.bulk_create(batch_to_flush)
         except Exception as e:
             logger.error(f"Failed to flush buffered audit events: {e}")
 

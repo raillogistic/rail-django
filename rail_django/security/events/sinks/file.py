@@ -16,7 +16,9 @@ class FileSink(EventSink):
 
     def write(self, event: "SecurityEvent") -> None:
         log_data = event.to_dict()
-        message = json.dumps(log_data, cls=DjangoJSONEncoder, ensure_ascii=False)
+        message = json.dumps(
+            log_data, cls=DjangoJSONEncoder, ensure_ascii=False, default=str
+        )
 
         level = {
             "debug": logging.DEBUG,
