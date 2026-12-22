@@ -43,42 +43,55 @@ def _fast_copy(obj: Any) -> Any:
     return obj
 
 
-def _project_section_value(value: Any, allowed_keys: set[str] | None) -> Any:
+def _project_section_value(
+    value: Any, allowed_keys: set[str] | None, *, copy_values: bool = True
+) -> Any:
     if not allowed_keys:
-        return _fast_copy(value)
+        return _fast_copy(value) if copy_values else value
     if isinstance(value, dict):
-        return {
-            key: _fast_copy(item) for key, item in value.items() if key in allowed_keys
-        }
+        if copy_values:
+            return {
+                key: _fast_copy(item)
+                for key, item in value.items()
+                if key in allowed_keys
+            }
+        return {key: item for key, item in value.items() if key in allowed_keys}
     if isinstance(value, list):
         projected: list[Any] = []
         for entry in value:
             if isinstance(entry, dict):
-                projected.append(
-                    {
-                        key: _fast_copy(item)
-                        for key, item in entry.items()
-                        if key in allowed_keys
-                    }
-                )
+                if copy_values:
+                    projected.append(
+                        {
+                            key: _fast_copy(item)
+                            for key, item in entry.items()
+                            if key in allowed_keys
+                        }
+                    )
+                else:
+                    projected.append(
+                        {key: item for key, item in entry.items() if key in allowed_keys}
+                    )
             else:
-                projected.append(_fast_copy(entry))
+                projected.append(_fast_copy(entry) if copy_values else entry)
         return projected
-    return _fast_copy(value)
+    return _fast_copy(value) if copy_values else value
 
 
 def _project_schema_payload(
     payload: dict[str, Any],
     include_sections: set[str],
     include_section_subfields: dict[str, set[str]],
+    *,
+    copy_values: bool = True,
 ) -> dict[str, Any]:
     if not include_sections:
-        return _fast_copy(payload)
+        return _fast_copy(payload) if copy_values else payload
 
     result: dict[str, Any] = {}
     for key in ("app", "model", "metadata_version"):
         if key in payload:
-            result[key] = _fast_copy(payload[key])
+            result[key] = _fast_copy(payload[key]) if copy_values else payload[key]
 
     for section in include_sections:
         if section not in payload:
@@ -86,6 +99,7 @@ def _project_schema_payload(
         result[section] = _project_section_value(
             payload[section],
             include_section_subfields.get(section),
+            copy_values=copy_values,
         )
 
     return result
@@ -146,7 +160,9 @@ class ModelSchemaExtractor(
             tenant_id=resolved_tenant_id,
         )
         if cached:
-            return _project_schema_payload(cached, include, section_subfields)
+            return _project_schema_payload(
+                cached, include, section_subfields, copy_values=True
+            )
 
         try:
             model = apps.get_model(app_name, model_name)
@@ -265,7 +281,12 @@ class ModelSchemaExtractor(
                 tenant_id=resolved_tenant_id,
             )
 
-        return _project_schema_payload(result, include, section_subfields)
+        return _project_schema_payload(
+            result,
+            include,
+            section_subfields,
+            copy_values=should_cache_full_payload,
+        )
 
     def _extract_field_groups(self, model: Any, graphql_meta: Any) -> list[dict]:
         """Extract field grouping information."""

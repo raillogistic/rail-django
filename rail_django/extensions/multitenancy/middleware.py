@@ -52,4 +52,8 @@ class TenantContextMiddleware:
         if self._is_root_field(info):
             resolve_tenant_id(context, schema_name=schema_name)
         result = next_resolver(root, info, **kwargs)
-        return filter_result_for_tenant(result, info, schema_name=schema_name)
+        if result is None or isinstance(result, (str, int, float, bool, dict)):
+            return result
+        return filter_result_for_tenant(
+            result, info, schema_name=schema_name, settings=settings
+        )

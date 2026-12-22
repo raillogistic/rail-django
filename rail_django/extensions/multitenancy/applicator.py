@@ -309,10 +309,22 @@ def apply_tenant_to_input(
 
 
 def filter_result_for_tenant(
-    result: Any, info: Any, *, schema_name: Optional[str] = None
+    result: Any,
+    info: Any,
+    *,
+    schema_name: Optional[str] = None,
+    settings: Optional[MultitenancySettings] = None,
 ) -> Any:
-    settings = get_multitenancy_settings(schema_name)
-    _ensure_supported_isolation_mode(settings)
+    if result is None or isinstance(result, (str, int, float, bool, dict)):
+        return result
+    if isinstance(result, (list, tuple)) and (
+        not result or not isinstance(result[0], models.Model)
+    ):
+        return result
+
+    if settings is None:
+        settings = get_multitenancy_settings(schema_name)
+        _ensure_supported_isolation_mode(settings)
     if not settings.enabled:
         return result
 

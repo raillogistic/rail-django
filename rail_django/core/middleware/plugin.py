@@ -45,7 +45,7 @@ class PluginMiddleware(BaseMiddleware):
         Returns:
             Resolver result, potentially modified by plugins.
         """
-        if not self.enabled:
+        if not self.enabled or not plugin_manager.has_enabled_plugins():
             return next_resolver(root, info, **kwargs)
 
         schema_name = getattr(info.context, "schema_name", None) or self.schema_name

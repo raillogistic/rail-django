@@ -489,7 +489,16 @@ class MultiSchemaGraphQLView(AuthenticationMixin, IntrospectionMixin, ResponseMi
             builder = schema_registry.get_schema_builder(schema_name)
             builder_middleware = list(getattr(builder, "get_middleware", lambda: [])())
             core_middleware = get_middleware_stack(schema_name)
-            self.middleware = builder_middleware + core_middleware
+            merged = list(builder_middleware)
+            seen_ids = {id(mw) for mw in merged}
+            seen_types = {type(mw) for mw in merged}
+            for mw in core_middleware:
+                if id(mw) in seen_ids or type(mw) in seen_types:
+                    continue
+                merged.append(mw)
+                seen_ids.add(id(mw))
+                seen_types.add(type(mw))
+            self.middleware = merged
         except Exception as e:
             logger.exception("Failed to configure middleware for '%s': %s", schema_name, e)
             raise RuntimeError(

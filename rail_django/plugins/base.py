@@ -169,6 +169,8 @@ class PluginManager:
 
     def load_plugins(self) -> None:
         """Load plugins from Django settings."""
+        if self._loaded:
+            return
         with self._lock:
             if self._loaded:
                 return
@@ -235,6 +237,14 @@ class PluginManager:
     def get_enabled_plugins(self) -> list[BasePlugin]:
         """Get all enabled plugins."""
         return [plugin for plugin in self._plugins.values() if plugin.is_enabled()]
+
+    def has_enabled_plugins(self) -> bool:
+        """Fast-path check for whether any enabled plugin is loaded."""
+        if not self._loaded:
+            self.load_plugins()
+        if not self._plugins:
+            return False
+        return any(plugin.is_enabled() for plugin in self._plugins.values())
 
     def unload_plugin(self, name: str) -> bool:
         """
