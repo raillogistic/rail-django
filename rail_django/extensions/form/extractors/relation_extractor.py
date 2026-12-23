@@ -237,6 +237,17 @@ class RelationExtractorMixin:
                 else getattr(field, "editable", True)
             )
 
+            if is_reverse:
+                is_required = False
+                is_nullable = bool(getattr(field, "null", True))
+            elif relation_type == "MANY_TO_MANY":
+                # Django's ManyToManyField always reports null=False; optionality uses blank.
+                is_required = not bool(getattr(field, "blank", False))
+                is_nullable = bool(getattr(field, "blank", False))
+            else:
+                is_required = not bool(getattr(field, "null", True))
+                is_nullable = bool(getattr(field, "null", True))
+
             return {
                 "name": to_camel_case(field.name)
                 if hasattr(field, "name")
@@ -251,8 +262,8 @@ class RelationExtractorMixin:
                 "related_verbose_name": str(related_model._meta.verbose_name),
                 "relation_type": relation_type,
                 "is_to_many": bool(is_to_many),
-                "required": not is_reverse and not getattr(field, "null", True),
-                "nullable": bool(getattr(field, "null", True)),
+                "required": is_required,
+                "nullable": is_nullable,
                 "read_only": not bool(relation_editable),
                 "disabled": False,
                 "hidden": False,

@@ -1087,9 +1087,18 @@ class FieldExtractorMixin:
                     else None
                 )
             if wants("required"):
-                result["required"] = not is_reverse and not getattr(field, "null", True)
+                if is_reverse:
+                    result["required"] = False
+                elif relation_type == "MANY_TO_MANY":
+                    # Django's ManyToManyField always reports null=False; optionality uses blank.
+                    result["required"] = not bool(getattr(field, "blank", False))
+                else:
+                    result["required"] = not getattr(field, "null", True)
             if wants("nullable"):
-                result["nullable"] = getattr(field, "null", True)
+                if relation_type == "MANY_TO_MANY":
+                    result["nullable"] = bool(getattr(field, "blank", False))
+                else:
+                    result["nullable"] = getattr(field, "null", True)
             if wants("editable"):
                 result["editable"] = getattr(field, "editable", True)
             if wants("lookup_field"):

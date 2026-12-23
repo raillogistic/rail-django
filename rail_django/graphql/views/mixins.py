@@ -14,7 +14,8 @@ import logging
 from typing import Any, Optional
 
 from django.conf import settings
-from django.http import HttpRequest, JsonResponse
+from django.core.exceptions import RequestDataTooBig
+from django.http import HttpRequest, JsonResponse, RawPostDataException
 from django.utils import timezone as django_timezone
 
 from graphql import parse
@@ -496,10 +497,17 @@ class QueryMixin:
         if request.method == "GET":
             query = request.GET.get("query", "")
             return str(query) if query is not None else ""
-        if not request.body:
+        content_type = request.META.get("CONTENT_TYPE", "").lower()
+        if "multipart/form-data" in content_type:
             return ""
         try:
-            body = json.loads(request.body.decode("utf-8"))
+            raw_body = request.body
+        except (RawPostDataException, RequestDataTooBig):
+            return ""
+        if not raw_body:
+            return ""
+        try:
+            body = json.loads(raw_body.decode("utf-8"))
         except Exception:
             return ""
         if isinstance(body, dict):
@@ -510,7 +518,7 @@ class QueryMixin:
     def _apply_persisted_query(self, request: HttpRequest,
                                 schema_name: str) -> Optional[JsonResponse]:
         """Apply persisted query resolution to a request."""
-        if request.method != "POST" or not request.body:
+        if request.method != "POST":
             return None
 
         content_type = request.META.get("CONTENT_TYPE", "").lower()
@@ -518,7 +526,14 @@ class QueryMixin:
             return None
 
         try:
-            payload = json.loads(request.body.decode("utf-8"))
+            raw_body = request.body
+        except (RawPostDataException, RequestDataTooBig):
+            return None
+        if not raw_body:
+            return None
+
+        try:
+            payload = json.loads(raw_body.decode("utf-8"))
         except Exception:
             return None
 

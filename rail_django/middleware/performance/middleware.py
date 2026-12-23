@@ -8,7 +8,9 @@ import time
 from typing import Optional
 
 from django.conf import settings
+from django.core.exceptions import RequestDataTooBig
 from django.db import connection
+from django.http import RawPostDataException
 from django.utils.deprecation import MiddlewareMixin
 
 from .aggregator import get_performance_aggregator
@@ -45,8 +47,9 @@ class GraphQLPerformanceMiddleware(MiddlewareMixin):
 
         request._graphql_request_id = f"req_{int(time.time() * 1000)}_{id(request)}"
         request._graphql_start_time = time.time()
-        query_name = self._resolve_query_name(request)
-        request._graphql_query_text = self._extract_query_text(request)
+        query_text = self._extract_query_text(request)
+        query_name = self._resolve_query_name(request, query_text=query_text)
+        request._graphql_query_text = query_text
 
         request._graphql_metrics = RequestMetrics(
             request_id=request._graphql_request_id,
@@ -136,13 +139,32 @@ class GraphQLPerformanceMiddleware(MiddlewareMixin):
             if candidates:
                 metrics.warnings.append("Potential N+1 query pattern detected")
 
-    def _resolve_query_name(self, request) -> str:
-        query_text = self._extract_query_text(request)
+    def _is_multipart_request(self, request) -> bool:
+        content_type = (
+            request.META.get("CONTENT_TYPE", "")
+            if hasattr(request, "META") and isinstance(request.META, dict)
+            else ""
+        ) or getattr(request, "content_type", "")
+        return "multipart/form-data" in str(content_type).lower()
+
+    def _safe_request_body(self, request) -> bytes:
+        """Read request.body safely without buffering multipart uploads."""
+        if request.method == "GET" or self._is_multipart_request(request):
+            return b""
+        try:
+            return request.body or b""
+        except (RawPostDataException, RequestDataTooBig):
+            return b""
+
+    def _resolve_query_name(self, request, query_text: Optional[str] = None) -> str:
+        if query_text is None:
+            query_text = self._extract_query_text(request)
         if not query_text:
-            return "unknown"
-        if request.method == "POST" and request.body:
+            return "multipart_upload" if self._is_multipart_request(request) else "unknown"
+        raw_body = self._safe_request_body(request)
+        if request.method == "POST" and raw_body:
             try:
-                payload = json.loads(request.body.decode("utf-8"))
+                payload = json.loads(raw_body.decode("utf-8"))
             except Exception:
                 payload = {}
             if isinstance(payload, dict):
@@ -169,10 +191,11 @@ class GraphQLPerformanceMiddleware(MiddlewareMixin):
         if request.method == "GET":
             query = request.GET.get("query", "")
             return str(query) if query is not None else ""
-        if not request.body:
+        raw_body = self._safe_request_body(request)
+        if not raw_body:
             return ""
         try:
-            payload = json.loads(request.body.decode("utf-8"))
+            payload = json.loads(raw_body.decode("utf-8"))
         except Exception:
             return ""
         if isinstance(payload, dict):

@@ -129,3 +129,35 @@ def test_extract_relations_ignores_historical_records_relations():
         relations = extractor._extract_relations(Product, user=None, graphql_meta=None)
 
     assert [item["field_name"] for item in relations] == ["category"]
+
+
+def test_many_to_many_required_uses_blank_not_null():
+    from django.db import models
+
+    extractor = FormConfigExtractor(schema_name="default")
+    related_model = type(
+        "Tag",
+        (),
+        {"_meta": SimpleNamespace(app_label="test_app", verbose_name="tag")},
+    )
+
+    optional_m2m = models.ManyToManyField(related_model, blank=True)
+    optional_m2m.name = "optional_tags"
+    optional_m2m.auto_created = False
+    optional_m2m.remote_field = SimpleNamespace(model=related_model)
+
+    required_m2m = models.ManyToManyField(related_model, blank=False)
+    required_m2m.name = "required_tags"
+    required_m2m.auto_created = False
+    required_m2m.remote_field = SimpleNamespace(model=related_model)
+
+    optional_schema = extractor._extract_relation(Product, optional_m2m, user=None)
+    required_schema = extractor._extract_relation(Product, required_m2m, user=None)
+
+    assert optional_schema["relation_type"] == "MANY_TO_MANY"
+    assert optional_schema["required"] is False
+    assert optional_schema["nullable"] is True
+
+    assert required_schema["relation_type"] == "MANY_TO_MANY"
+    assert required_schema["required"] is True
+    assert required_schema["nullable"] is False
