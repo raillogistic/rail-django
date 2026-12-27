@@ -64,7 +64,9 @@ class NestedDeleteMixin:
                 ]
 
                 for required_field in required_fields:
-                    if required_field not in input_data:
+                    field_obj = model._meta.get_field(required_field)
+                    attname = getattr(field_obj, "attname", required_field)
+                    if required_field not in input_data and attname not in input_data:
                         errors.append(f"Required field '{required_field}' is missing")
 
             # Validate field types and constraints

@@ -197,10 +197,11 @@ class NestedOperationHandlerBase:
                 if (
                     allow_self_created_by
                     and is_attname_input
-                    and field.name in ("created_by", "requested_by")
+                    and field.name in ("created_by", "requested_by", "user")
                     and not isinstance(value, dict)
                     and user_pk is not None
                     and value == user_pk
+                    and (field.name != "user" or isinstance(user, field.related_model))
                 ):
                     regular_fields[field_attname] = value
                 elif (
