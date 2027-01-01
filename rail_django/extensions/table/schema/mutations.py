@@ -4,6 +4,7 @@ import graphene
 
 from .inputs import BulkEditInput, ExecuteTableActionInput
 from .types import BulkEditResultType, TableActionResultType
+from ..assistant.schema import TableAiImproveMutation, TableAiSearchMutation
 from ..services.action_executor import execute_table_action
 from ..services.bulk_edit import apply_bulk_edit
 
@@ -26,6 +27,8 @@ class TableMutations(graphene.ObjectType):
         BulkEditResultType,
         input=BulkEditInput(required=True),
     )
+    tableAiSearch = TableAiSearchMutation.Field()
+    tableAiImprove = TableAiImproveMutation.Field()
 
     def resolve_executeBulkEdit(self, info, input):
         return apply_bulk_edit(

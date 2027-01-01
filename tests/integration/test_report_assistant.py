@@ -321,6 +321,49 @@ def test_a_wrong_answer_is_corrected_once_then_given_up():
     assert len(received) == 4
 
 
+@override_settings(EMAIL_BACKEND="django.core.mail.backends.locmem.EmailBackend")
+def test_share_by_email_escapes_html_attaches_xlsx_and_checks_permissions(settings):
+    from django.core import mail
+
+    settings.RAIL_DJANGO_REPORTING["assistant"]["shares_per_hour"] = 2
+    ann = person("ann")
+    ann.email = "ann@example.com"
+    ann.save(update_fields=["email"])
+
+    result = assistant(ann).share_by_email(
+        recipients="alice@example.com; bob@example.com",
+        title="Ventes <script>alert(1)</script>",
+        subject="Rapport\r\nBcc: evil@example.com",
+        message="<b>Hello</b>",
+        raw=GOOD,
+    )
+    assert result["recipients"] == ["alice@example.com", "bob@example.com"]
+    assert result["rows"] == 2
+    assert len(mail.outbox) == 1
+    sent = mail.outbox[0]
+    assert "\r" not in sent.subject and "\n" not in sent.subject
+    assert sent.reply_to == ["ann@example.com"]
+    html_body, mime = sent.alternatives[0]
+    assert mime == "text/html"
+    assert "<script>" not in html_body and "&lt;script&gt;" in html_body
+    assert "<b>Hello</b>" not in html_body and "&lt;b&gt;Hello&lt;/b&gt;" in html_body
+    assert "Outils" not in html_body and "30,30" not in html_body
+    assert "Ouvrir l'application" not in html_body
+    assert "Pièce jointe" in html_body
+    assert len(sent.attachments) == 1
+    wb = openpyxl.load_workbook(BytesIO(sent.attachments[0][1]))
+    assert wb.sheetnames == ["État", "Critères"]
+
+    # Blocked user cannot share
+    with pytest.raises(ReportingError):
+        assistant(person("blocked")).share_by_email(["alice@example.com"], raw=GOOD)
+
+    # Second allowed send succeeds, third hits shares_per_hour=2
+    assistant(ann).share_by_email(["alice@example.com"], raw=GOOD)
+    with pytest.raises(ReportingError, match="Limite de 2 envois"):
+        assistant(ann).share_by_email(["alice@example.com"], raw=GOOD)
+
+
 def test_questions_refusals_failures_and_limits():
     user = person("ann")
     answers.extend([{"action": "question", "message": "Lesquels ?"}, {"action": "refuse", "message": "Absent."}, TimeoutError("key sk-123"), "text", None])

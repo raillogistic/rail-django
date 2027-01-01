@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from contextlib import contextmanager
 from datetime import date, datetime
@@ -13,15 +14,21 @@ from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.contrib.auth import get_user_model
+from django.core.exceptions import ValidationError
+from django.core.mail import EmailMultiAlternatives
+from django.core.validators import validate_email
 from django.db import connections, router, transaction
 from django.utils import timezone
+from django.utils.text import slugify
 
+from rail_django.extensions.excel.builder import render_excel
 from rail_django.security import EventType, security
 from rail_django.utils.cache import shared_cache
 
 from ..models import ReportingSavedQuery
 from ..types import ReportingError
-from .config import assistant_provider, assistant_setting
+from .config import assistant_email_sender, assistant_provider, assistant_setting
+from .email_template import render_share_email
 from .prompt import build_improve_messages, build_messages
 from .runner import empty_reason, inspect_values, run_spec
 from .sources import allowed_sources
@@ -32,6 +39,11 @@ logger = logging.getLogger(__name__)
 MAX_QUESTION = 1000
 MAX_HISTORY = 10
 MAX_TITLE = 140
+MAX_SUBJECT = 200
+MAX_SHARE_MESSAGE = 1000
+MAX_RECIPIENTS = 20
+XLSX_CONTENT_TYPE = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+_RECIPIENT_SPLIT = re.compile(r"[,;\s]+")
 IMPROVED_QUESTION = 600  # asked of the AI; up to MAX_QUESTION is accepted
 MAX_INSPECT_STEPS = 2
 BUSY_SECONDS = 300  # frees the place quickly if the server stops mid-question (timeout is 180s)
@@ -88,6 +100,11 @@ class ReportAssistant:
         maximum = assistant_setting("runs_per_minute")
         with self._one_at_a_time() as cache:
             self._count(cache, "run", maximum, 60, f"Limite de {maximum} états par minute atteinte. Patientez un instant.")
+
+    def _count_share(self) -> None:
+        maximum = assistant_setting("shares_per_hour")
+        with self._one_at_a_time() as cache:
+            self._count(cache, "share", maximum, 3600, f"Limite de {maximum} envois par heure atteinte. Réessayez plus tard.")
 
     @contextmanager
     def _question(self) -> Iterator[None]:
@@ -313,23 +330,43 @@ class ReportAssistant:
         self._audit("report_assistant.delete", EventType.DATA_DELETE, id=item.pk, title=item.title)
         item.delete()
 
-    def _build_workbook(self, title: str, raw: Any, *, item_id: Any = None) -> tuple[str, dict[str, list[list]]]:
-        self._require_access()
-        self._count_run()
+    def _export_data(self, title: str, raw: Any) -> dict[str, Any]:
         spec = validate_spec(raw, self.user, self.scope)
         result = run_spec(spec, self.user, maximum=MAX_LIMIT)
+        summary_lines = describe(spec)
         rows = [[("Oui" if value else "Non") if isinstance(value, bool) else value for value in row] for row in result["rows"]]
         sheet = [[column["label"] for column in result["columns"]], *rows]
         if result["total"]:
             total = ["" if value is None else value for value in result["total"]]
             sheet.append([total[0] if total[0] != "" else "TOTAL", *total[1:]])
-        criteria = [["État", title], *[line.split(" : ", 1) for line in describe(spec)], ["Lignes", len(rows)]]
+        criteria = [["État", title], *[line.split(" : ", 1) for line in summary_lines], ["Lignes", len(rows)]]
+        truncated_notice = ""
         if result["truncated"]:
-            notice = f"Résultat tronqué : seules les {MAX_LIMIT} premières lignes figurent ici. Ajoutez un filtre."
-            sheet.append([notice])
-            criteria.append(["Attention", notice])
-        self._audit("report_assistant.export", EventType.DATA_EXPORT, id=item_id, title=title, rows=len(rows), spec=spec.clean)
-        return title, {"État": sheet, "Critères": [["Critère", "Valeur"], *criteria]}
+            truncated_notice = f"Résultat tronqué : seules les {MAX_LIMIT} premières lignes figurent ici. Ajoutez un filtre."
+            sheet.append([truncated_notice])
+            criteria.append(["Attention", truncated_notice])
+        return {
+            "spec": spec,
+            "result": result,
+            "summary_lines": summary_lines,
+            "rows": rows,
+            "truncated_notice": truncated_notice,
+            "sheets": {"État": sheet, "Critères": [["Critère", "Valeur"], *criteria]},
+        }
+
+    def _build_workbook(self, title: str, raw: Any, *, item_id: Any = None) -> tuple[str, dict[str, list[list]]]:
+        self._require_access()
+        self._count_run()
+        exported = self._export_data(title, raw)
+        self._audit(
+            "report_assistant.export",
+            EventType.DATA_EXPORT,
+            id=item_id,
+            title=title,
+            rows=len(exported["rows"]),
+            spec=exported["spec"].clean,
+        )
+        return title, exported["sheets"]
 
     def workbook(self, pk: Any) -> tuple[str, dict[str, list[list]]]:
         """Sheets of a saved report, recomputed now with the reader's current rights."""
@@ -340,6 +377,148 @@ class ReportAssistant:
         """Sheets of an unsaved preview spec, validated and executed with the caller's current rights."""
         safe_title = _text(title, MAX_TITLE) or "État"
         return self._build_workbook(safe_title, raw)
+
+    @staticmethod
+    def _parse_recipients(recipients: Any) -> list[str]:
+        raw_items: list[str] = []
+        if isinstance(recipients, str):
+            raw_items = [part for part in _RECIPIENT_SPLIT.split(recipients) if part]
+        elif isinstance(recipients, (list, tuple)):
+            for entry in recipients:
+                if isinstance(entry, str):
+                    raw_items.extend(part for part in _RECIPIENT_SPLIT.split(entry) if part)
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for candidate in raw_items:
+            address = candidate.strip()
+            if not address:
+                continue
+            if "\r" in address or "\n" in address:
+                raise ReportingError(f"Adresse e-mail invalide : {address[:80]}")
+            try:
+                validate_email(address)
+            except ValidationError as exc:
+                raise ReportingError(f"Adresse e-mail invalide : {address[:80]}") from exc
+            lowered = address.lower()
+            if lowered not in seen:
+                seen.add(lowered)
+                cleaned.append(address)
+        if not cleaned:
+            raise ReportingError("Indiquez au moins une adresse e-mail valide.")
+        if len(cleaned) > MAX_RECIPIENTS:
+            raise ReportingError(f"Maximum {MAX_RECIPIENTS} destinataires par envoi.")
+        return cleaned
+
+    def share_by_email(
+        self,
+        recipients: Any,
+        title: Any = "",
+        raw: Any = None,
+        pk: Any = None,
+        message: Any = "",
+        subject: Any = "",
+    ) -> dict[str, Any]:
+        """Execute a report with caller rights and send a formatted email with the Excel attachment."""
+        self._require_access()
+        recipient_list = self._parse_recipients(recipients)
+        item = self._own(pk) if pk else None
+        effective_spec = raw if raw is not None else (item.spec if item is not None else None)
+        if effective_spec is None:
+            raise ReportingError("Aucun état à partager.")
+        safe_title = _text(title, MAX_TITLE) or (item.title if item is not None else "État")
+        safe_subject = " ".join(_text(subject, MAX_SUBJECT).splitlines()).strip() or f"État partagé : {safe_title}"
+        safe_message = _text(message, MAX_SHARE_MESSAGE)
+
+        self._count_run()
+        self._count_share()
+        exported = self._export_data(safe_title, effective_spec)
+        xlsx_bytes = render_excel(exported["sheets"], config={"date_format": "DD/MM/YYYY"})
+        filename = f"{slugify(safe_title)[:80] or 'etat'}.xlsx"
+
+        zone_name = assistant_setting("time_zone") or settings.TIME_ZONE
+        generated_at = timezone.localtime(timezone.now(), ZoneInfo(zone_name))
+        sender_name = (self.user.get_full_name() or getattr(self.user, "username", "") or "Un utilisateur").strip()
+        raw_sender_email = (getattr(self.user, "email", "") or "").strip()
+        reply_to: Optional[list[str]] = None
+        if raw_sender_email and "\r" not in raw_sender_email and "\n" not in raw_sender_email:
+            try:
+                validate_email(raw_sender_email)
+                reply_to = [raw_sender_email]
+            except ValidationError:
+                reply_to = None
+
+        app_name = assistant_setting("app_name") or "Assistant d'états IA"
+        app_url = assistant_setting("app_url") or getattr(settings, "APP_URL", "")
+        signature = assistant_setting("email_signature") or app_name
+
+        text_body, html_body = render_share_email(
+            title=safe_title,
+            sender_name=sender_name,
+            generated_at=generated_at,
+            summary_lines=exported["summary_lines"],
+            columns=exported["result"]["columns"],
+            rows=exported["result"]["rows"],
+            total=exported["result"]["total"],
+            filename=filename,
+            file_size_bytes=len(xlsx_bytes),
+            message=safe_message,
+            truncated_notice=exported["truncated_notice"],
+            app_name=app_name,
+            app_url=app_url,
+            signature=signature,
+        )
+
+        attachments = [(filename, xlsx_bytes, XLSX_CONTENT_TYPE)]
+        sender = assistant_email_sender()
+        try:
+            if sender is not None:
+                sender(
+                    recipients=recipient_list,
+                    subject=safe_subject,
+                    body=text_body,
+                    html_body=html_body,
+                    attachments=attachments,
+                    reply_to=reply_to,
+                    metadata={
+                        "scope": self.scope,
+                        "title": safe_title,
+                        "user": self.user,
+                        "item_id": item.pk if item is not None else None,
+                    },
+                )
+            else:
+                email_msg = EmailMultiAlternatives(
+                    subject=safe_subject,
+                    body=text_body,
+                    from_email=settings.DEFAULT_FROM_EMAIL,
+                    to=recipient_list,
+                    reply_to=reply_to,
+                )
+                email_msg.attach_alternative(html_body, "text/html")
+                for att_name, att_content, att_type in attachments:
+                    email_msg.attach(att_name, att_content, att_type)
+                email_msg.send(fail_silently=False)
+        except ReportingError:
+            raise
+        except Exception as exc:
+            logger.exception("Report assistant: email share failed")
+            raise ReportingError("L'envoi de l'e-mail a échoué. Vérifiez la configuration SMTP ou réessayez.") from exc
+
+        self._audit(
+            "report_assistant.share",
+            EventType.DATA_EXPORT,
+            id=item.pk if item is not None else None,
+            title=safe_title,
+            recipients=recipient_list,
+            rows=len(exported["rows"]),
+            spec=exported["spec"].clean,
+        )
+        return {
+            "recipients": recipient_list,
+            "filename": filename,
+            "rows": len(exported["rows"]),
+            "truncated": bool(exported["result"]["truncated"]),
+        }
 
 
 __all__ = ["ReportAssistant"]

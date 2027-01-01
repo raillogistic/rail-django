@@ -4,6 +4,7 @@ import graphene
 
 from .inputs import TableRowsInput
 from .types import TableBootstrapMinimalType, TableBootstrapType, TableRowsType
+from ..assistant.schema import TableAiPayload, resolve_table_ai_state
 from ..services.bootstrap import build_table_bootstrap_payload
 from ..services.data_resolver import resolve_table_rows
 from ..services.progressive_loader import build_minimal_bootstrap
@@ -25,6 +26,12 @@ class TableQuery(graphene.ObjectType):
         app=graphene.String(required=True),
         model=graphene.String(required=True),
         persistenceKey=graphene.String(),
+    )
+    tableAiState = graphene.Field(
+        TableAiPayload,
+        app=graphene.String(required=True),
+        model=graphene.String(required=True),
+        required=True,
     )
 
     def resolve_tableBootstrap(
@@ -67,3 +74,6 @@ class TableQuery(graphene.ObjectType):
             schema_name=getattr(info.context, "schema_name", "default"),
         )
         return build_minimal_bootstrap(payload)
+
+    def resolve_tableAiState(self, info, app: str, model: str):
+        return resolve_table_ai_state(info, app=app, model=model)

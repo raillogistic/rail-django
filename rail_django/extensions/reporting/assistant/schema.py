@@ -89,6 +89,33 @@ class ReportAssistantDelete(graphene.Mutation):
         return _answer(lambda: ReportAssistant(info.context, scope).delete(id))
 
 
+class ReportAssistantShare(graphene.Mutation):
+    """Execute a report and send it by email as a formatted message with Excel attachment."""
+
+    Output = ReportAssistantPayload
+
+    class Arguments:
+        scope = graphene.String(required=True)
+        recipients = graphene.List(graphene.NonNull(graphene.String), required=True)
+        title = graphene.String()
+        subject = graphene.String()
+        message = graphene.String()
+        spec = GenericScalar()
+        id = graphene.ID()
+
+    def mutate(self, info, scope, recipients, title="", subject="", message="", spec=None, id=None):
+        return _answer(
+            lambda: ReportAssistant(info.context, scope).share_by_email(
+                recipients=recipients,
+                title=title,
+                raw=spec,
+                pk=id,
+                message=message,
+                subject=subject,
+            )
+        )
+
+
 class ReportAssistantQuery(graphene.ObjectType):
     report_assistant = graphene.Field(ReportAssistantPayload, scope=graphene.String(required=True), required=True)
     report_assistant_open = graphene.Field(
@@ -116,6 +143,7 @@ class ReportAssistantMutation(graphene.ObjectType):
     report_assistant_improve = ReportAssistantImprove.Field()
     report_assistant_save = ReportAssistantSave.Field()
     report_assistant_delete = ReportAssistantDelete.Field()
+    report_assistant_share = ReportAssistantShare.Field()
 
 
 __all__ = ["ReportAssistantMutation", "ReportAssistantQuery"]

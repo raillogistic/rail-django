@@ -12,9 +12,14 @@ DEFAULTS = {
     "provider": "",
     "available": "",
     "settings_provider": "",
+    "email_sender": "",
+    "app_name": "Assistant d'états IA",
+    "app_url": "",
+    "email_signature": "",
     "time_zone": "",
     "questions_per_hour": 20,
     "runs_per_minute": 30,
+    "shares_per_hour": 30,
     "saved_per_user": 200,
     "allow_value_inspection": False,
 }
@@ -47,4 +52,10 @@ def assistant_provider() -> Optional[Callable[[list[dict]], dict]]:
     return import_string(path)
 
 
-__all__ = ["DYNAMIC_KEYS", "assistant_provider", "assistant_setting"]
+def assistant_email_sender() -> Optional[Callable[..., Any]]:
+    """Optional project email delivery hook; falls back to Django's EmailMultiAlternatives."""
+    path = assistant_setting("email_sender")
+    return import_string(path) if path else None
+
+
+__all__ = ["DYNAMIC_KEYS", "assistant_email_sender", "assistant_provider", "assistant_setting"]
