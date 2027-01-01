@@ -93,6 +93,7 @@ class Spec:
     having: list[Condition] = field(default_factory=list)
     sort: list[tuple[str, bool]] = field(default_factory=list)
     limit: Optional[int] = None
+    pivot: Optional[Column] = None  # a period shown as columns, with a total and an average
     clean: dict = field(default_factory=dict)
 
 
@@ -199,7 +200,7 @@ def validate_spec(raw: Any, user: Any, scope: str, sources: Optional[dict[str, R
     ``sources``: what ``allowed_sources`` just returned for this user and scope, when the
     caller already has it.
     """
-    raw = _object(raw, {"source", "columns", "measures", "filters", "having", "sort", "limit"}, {"source"}, "Demande")
+    raw = _object(raw, {"source", "columns", "measures", "filters", "having", "sort", "limit", "pivot"}, {"source"}, "Demande")
     sources = allowed_sources(user, scope) if sources is None else sources
     source = sources[_name(raw["source"], sources, "Données")]
     fields = readable_fields(source, user)
@@ -257,8 +258,14 @@ def validate_spec(raw: Any, user: Any, scope: str, sources: Optional[dict[str, R
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or not 1 <= limit <= MAX_LIMIT):
         raise ReportingError(f"Nombre de lignes : de 1 à {MAX_LIMIT}.")
 
+    pivot = None
+    if raw.get("pivot") is not None:
+        pivot = columns.get(_name(raw["pivot"], {f"{c.field.name}.{c.grain}" for c in columns.values() if c.grain}, "Période en colonnes").replace(".", "_"))
+        if pivot.grain == "day" or len(measures) != 1 or next(iter(measures.values())).function not in ("sum", "count") or having:
+            raise ReportingError("Période en colonnes : un mois, un trimestre ou une année, une seule somme ou un seul nombre, sans filtre sur total.")
+
     return Spec(
-        source, list(columns.values()), list(measures.values()), filters, having, sort, limit,
+        source, list(columns.values()), list(measures.values()), filters, having, sort, limit, pivot,
         clean={
             "source": source.code,
             "columns": [f"{c.field.name}.{c.grain}" if c.grain else c.field.name for c in columns.values()],
@@ -267,6 +274,7 @@ def validate_spec(raw: Any, user: Any, scope: str, sources: Optional[dict[str, R
             "having": [{"measure": c.target.key, "op": c.op, "value": _plain(c.value)} for c in having],
             "sort": [{"by": key, "direction": "desc" if desc else "asc"} for key, desc in sort],
             "limit": limit,
+            **({"pivot": f"{pivot.field.name}.{pivot.grain}"} if pivot else {}),
         },
     )
 
@@ -313,6 +321,8 @@ def describe(spec: Spec) -> list[str]:
         lines.append(f"{'Regroupé par' if spec.measures else 'Colonnes'} : {', '.join(c.label for c in spec.columns)}")
     if spec.measures:
         lines.append(f"Calculs : {', '.join(m.label for m in spec.measures)}")
+    if spec.pivot:
+        lines.append(f"Présentation : {spec.pivot.label} en colonnes, puis total et moyenne par {GRAINS[spec.pivot.grain]} affiché")
     for condition in [*spec.filters, *spec.having]:
         if condition.op == "is_empty":
             lines.append(f"Filtre : {condition.target.label} {'vide' if condition.value else 'renseigné'}")

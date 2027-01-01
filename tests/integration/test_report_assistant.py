@@ -129,6 +129,33 @@ def test_a_visibility_rule_that_repeats_rows_does_not_multiply_totals():
     assert rows(person("ann"), {"source": "posts", "columns": ["category"], "measures": [{"function": "count"}]}) == [["Outils", 1]]
 
 
+def test_months_as_columns_with_total_and_average():
+    from datetime import datetime, timezone as zone
+
+    user = person("ann")
+    for name, month in (("Vis", 1), ("Clou", 4), ("Robot", 4)):
+        Product.objects.filter(name=name).update(date_creation=datetime(2026, month, 10, tzinfo=zone.utc))
+    form = {"source": "products", "columns": ["category", "created.month"], "measures": [{"function": "count"}], "pivot": "created.month"}
+    spec = validate_spec(form, user, "shop")
+    result = run_spec(spec, user)
+    assert [column["label"] for column in result["columns"]] == ["Catégorie", "2026-01", "2026-02", "2026-03", "2026-04", "Total", "Moyenne par mois"]
+    assert [[str(value) for value in row] for row in result["rows"]] == [["Outils", "1", "0", "0", "1", "2", "0.50"], ["Jouets", "0", "0", "0", "1", "1", "0.25"]]
+    assert [str(value) for value in result["total"]] == ["None", "1", "0", "0", "2", "3", "0.75"]
+    assert validate_spec(spec.clean, user, "shop").clean == spec.clean and "moyenne par mois" in describe(spec)[3]
+    by_name = run_spec(validate_spec({**form, "sort": [{"by": "category"}], "limit": 1}, user, "shop"), user)
+    assert by_name["rows"][0][0] == "Jouets" and by_name["total"] is None and by_name["truncated"] is False
+    quarters = {**form, "columns": ["category", "created.quarter"], "pivot": "created.quarter", "measures": [{"function": "sum", "field": "price"}]}
+    assert [str(value) for value in run_spec(validate_spec(quarters, user, "shop"), user)["rows"][0]] == ["Outils", "10.10", "20.20", "30.30", "15.15"]
+    Product.objects.filter(name="Vis").update(date_creation=datetime(2020, 1, 10, tzinfo=zone.utc))
+    with pytest.raises(ReportingError, match="Trop de colonnes"):
+        run_spec(spec, user)
+    for changes in ({"pivot": "created"}, {"pivot": "category"}, {"pivot": "created.year"}, {"pivot": ["created.month"]}, {"measures": []},
+                    {"measures": [{"function": "avg", "field": "price"}]}, {"columns": ["category", "created.day"], "pivot": "created.day"},
+                    {"having": [{"measure": "count", "op": "gt", "value": 1}]}):
+        with pytest.raises(ReportingError):
+            validate_spec({**form, **changes}, user, "shop")
+
+
 def test_period_bounds():
     from datetime import date
 
@@ -424,3 +451,84 @@ def test_dynamic_settings_provider_overrides_only_safe_keys(settings):
     assert assistant_setting("provider") == f"{__name__}.fake_ai"
     assert assistant_setting("available") == ""
     assert assistant_provider() is fake_ai
+
+
+def test_always_group_by_totals_only_when_single_value():
+    register_source(ReportSource(
+        code="priced", title="Prix", model=Product, scopes=("shop",), access=lambda user: True,
+        always_group_by=("category",),
+        fields=(
+            SourceField("name", "Produit"),
+            SourceField("price", "Prix"),
+            SourceField("category", "Catégorie", path="category__name"),
+        ),
+    ))
+    user = person("ann")
+    mixed = run_spec(validate_spec({"source": "priced", "columns": ["name"], "measures": [{"function": "sum", "field": "price"}]}, user, "shop"), user)
+    assert mixed["total"] is None
+    single = run_spec(
+        validate_spec(
+            {
+                "source": "priced",
+                "columns": ["name"],
+                "measures": [{"function": "sum", "field": "price"}],
+                "filters": [{"field": "category", "op": "eq", "value": "Outils"}],
+            },
+            user,
+            "shop",
+        ),
+        user,
+    )
+    assert single["total"] is not None and str(single["total"][2]) == "30.30"
+
+
+def test_export_unsaved_spec_excel_endpoint():
+    import json
+
+    ann = person("ann")
+    url = "/api/v1/report-assistant/shop/excel/"
+    http = HttpClient()
+    payload = json.dumps({"title": "Aperçu", "spec": {"source": "products", "columns": ["name", "price"]}})
+    assert http.post(url, data=payload, content_type="application/json").status_code == 401
+    http.force_login(ann)
+    bad = http.post(url, data=json.dumps({"spec": {"source": "nope"}}), content_type="application/json")
+    assert bad.status_code == 400
+    response = http.post(url, data=payload, content_type="application/json")
+    assert response.status_code == 200
+    book = openpyxl.load_workbook(BytesIO(response.content))
+    cells = list(book["État"].iter_rows())
+    assert [cell.value for cell in cells[0]] == ["Produit", "Prix"] and cells[-1][0].value == "TOTAL"
+
+
+def test_report_assistant_run_graphql_query_and_provider_passed_once(monkeypatch):
+    import graphene
+    from django.test import RequestFactory
+
+    from rail_django.extensions.reporting.assistant import service as svc
+    from rail_django.extensions.reporting.assistant.schema import ReportAssistantQuery
+
+    user = person("ann")
+    assert svc.BUSY_SECONDS == 300
+    request = RequestFactory().post("/graphql/")
+    request.user = user
+    schema = graphene.Schema(query=ReportAssistantQuery)
+    res = schema.execute(
+        'query($spec: GenericScalar!) { reportAssistantRun(scope: "shop", spec: $spec) { ok message data } }',
+        variables={"spec": GOOD},
+        context_value=request,
+    )
+    assert res.errors is None
+    assert res.data["reportAssistantRun"]["ok"] is True
+    assert len(res.data["reportAssistantRun"]["data"]["result"]["rows"]) == 2
+
+    # Ensure toggling provider to None after _request doesn't cause TypeError in _converse.
+    calls = {"n": 0}
+
+    def flipping_provider():
+        calls["n"] += 1
+        return fake_ai if calls["n"] == 1 else None
+
+    answers.append({"action": "refuse", "message": "ok"})
+    monkeypatch.setattr(svc, "assistant_provider", flipping_provider)
+    assert assistant(user).ask("test")["action"] == "refuse"
+    assert calls["n"] == 1

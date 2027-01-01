@@ -17,11 +17,12 @@ from django.utils import timezone
 
 from ..types import ReportingError
 from .config import assistant_setting
-from .spec import Column, Condition, Spec, period_bounds
+from .spec import GRAINS, MAX_LIMIT, Column, Condition, Spec, period_bounds
 
 logger = logging.getLogger(__name__)
 
 PREVIEW_ROWS = 200
+MAX_PERIODS = 36
 TIMEOUT_MS = 10_000
 _TRUNC = {"day": TruncDay, "month": TruncMonth, "quarter": TruncQuarter, "year": TruncYear}
 _AGGREGATES = {"sum": Sum, "avg": Avg, "min": Min, "max": Max}
@@ -170,12 +171,69 @@ def _total(spec: Spec, rows: list[list]) -> list | None:
     return [sum(row[i] or 0 for row in rows) if add else None for i, add in enumerate(summed)] if any(summed) else None
 
 
+def _periods(found: set[str], grain: str) -> list[str]:
+    """Every period from the first to the last, so that an empty month counts in the average."""
+    size = {"month": 12, "quarter": 4, "year": 1}[grain]
+
+    def number(text: str) -> int:
+        return int(text[:4]) * size + (int(text[5:].lstrip("T")) - 1 if size > 1 else 0)
+
+    def text(value: int) -> str:
+        year, rest = divmod(value, size)
+        return {"month": f"{year:04d}-{rest + 1:02d}", "quarter": f"{year:04d} T{rest + 1}", "year": f"{year:04d}"}[grain]
+
+    numbers = [number(item) for item in found]
+    if numbers and max(numbers) - min(numbers) >= MAX_PERIODS:
+        raise ReportingError(f"Trop de colonnes : {MAX_PERIODS} périodes au plus. Ajoutez un filtre de date.")
+    return [text(value) for value in range(min(numbers), max(numbers) + 1)] if numbers else []
+
+
+def _pivoted(spec: Spec, rows: list[list]) -> tuple[list[dict], list[list], list | None]:
+    """Columns, rows and total with one column per period, then the total and the average."""
+    at, measure = spec.columns.index(spec.pivot), spec.measures[0]
+    kept = [index for index in range(len(spec.columns)) if index != at]
+    periods = _periods({row[at] for row in rows if row[at]}, spec.pivot.grain)
+    undated = [None] if any(row[at] is None for row in rows) else []
+    cells: dict[tuple, dict] = {}
+    for row in rows:
+        line = cells.setdefault(tuple(row[index] for index in kept), {})
+        line[row[at]] = line.get(row[at], 0) + (row[-1] or 0)
+
+    def figures(line: dict) -> list:
+        dated = sum(line.get(period, 0) for period in periods)
+        average = (Decimal(dated) / len(periods)).quantize(Decimal("0.01")) if periods else None
+        return [*(line.get(period, 0) for period in [*periods, *undated]), sum(line.values()), average]
+
+    lines = [[*key, *figures(line)] for key, line in sorted(cells.items(), key=lambda item: str(item[0]))]
+    places = {spec.columns[index].key: place for place, index in enumerate(kept)}
+    for key, descending in reversed(spec.sort or [(measure.key, True)]):
+        place = places.get(key, -2)  # the measure, or the period itself: by total
+        present = [line for line in lines if line[place] is not None]
+        lines = sorted(present, key=lambda line: line[place], reverse=descending) + [line for line in lines if line[place] is None]
+
+    forced = [places[column.key] for column in spec.columns if column.key in places and column.field.name in spec.source.always_group_by]
+    total = None
+    if len(lines) > 1 and len({tuple(line[place] for place in forced) for line in lines}) == 1:
+        whole: dict = {}
+        for line in cells.values():
+            for period, value in line.items():
+                whole[period] = whole.get(period, 0) + value
+        total = [*[None] * len(kept), *figures(whole)]
+    columns = [
+        *({"key": spec.columns[index].key, "label": spec.columns[index].label, "kind": spec.columns[index].kind} for index in kept),
+        *({"key": f"{spec.pivot.key}:{period}", "label": period or "Sans date", "kind": measure.kind} for period in [*periods, *undated]),
+        {"key": measure.key, "label": "Total", "kind": measure.kind},
+        {"key": f"{measure.key}:average", "label": f"Moyenne par {GRAINS[spec.pivot.grain]}", "kind": measure.kind},
+    ]
+    return columns, lines, total
+
+
 def run_spec(spec: Spec, user: Any, *, maximum: int = PREVIEW_ROWS) -> dict:
     """Return the columns, rows and total of a report, at most ``maximum`` rows."""
     wanted = min(spec.limit or maximum, maximum)
     try:
         # One row more tells whether something was left out.
-        found = _fetch(spec, user, wanted + 1)
+        found = _fetch(spec, user, (MAX_LIMIT if spec.pivot else wanted) + 1)
     except OperationalError as exc:
         logger.warning("Report assistant: query stopped (%s)", exc)
         raise ReportingError("Cette demande est trop lourde. Ajoutez un filtre, par exemple une période.") from exc
@@ -183,6 +241,13 @@ def run_spec(spec: Spec, user: Any, *, maximum: int = PREVIEW_ROWS) -> dict:
         logger.exception("Report assistant: query failed")
         raise ReportingError("Cet état n'a pas pu être calculé.") from exc
     items = [*spec.columns, *spec.measures]
+    if spec.pivot:
+        if len(found) > MAX_LIMIT:
+            raise ReportingError("Cette demande est trop lourde. Ajoutez un filtre, par exemple une période.")
+        columns, rows, total = _pivoted(spec, [[_display(row[item.key], item) for item in items] for row in found])
+        truncated = len(rows) > wanted and wanted != spec.limit
+        # A total that counts rows left out would not match the table.
+        return {"columns": columns, "rows": rows[:wanted], "total": total if len(rows) <= wanted else None, "truncated": truncated}
     rows = [[_display(row[item.key], item) for item in items] for row in found[:wanted]]
     truncated = len(found) > wanted and wanted != spec.limit
     return {

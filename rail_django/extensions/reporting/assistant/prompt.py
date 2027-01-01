@@ -45,6 +45,7 @@ Forme de "spec" (aucune autre clé) :
 - "period" attend l'une de ces valeurs : {periods}. Relatif à aujourd'hui (« cette année », « le mois dernier ») : "period". Date, mois ou année nommés (« 2026 », « décembre 2026 ») : toujours "between" avec des dates fixes, car l'état enregistré doit rester sur cette période.
 - Pour un type choice, donne le code, jamais le libellé. Pour un nom saisi par l'utilisateur, utilise "contains".
 - Dans un état groupé, un seuil sur le total d'un groupe (« clients qui doivent plus de 1000 ») va dans "having" ; un seuil sur chaque enregistrement va dans "filters".
+- "pivot" (facultatif) : tableau croisé. Une ligne par groupe, une colonne par période, puis le total et la moyenne par période. À utiliser pour « X par mois avec la moyenne », « moyenne mensuelle par X », « mois en colonnes ». Exemple : "columns": ["X", "date.month"], "pivot": "date.month", avec un seul calcul "sum" ou "count", sans "having". La moyenne est calculée d'office : n'ajoute pas "avg".
 - "limit" : null, sauf si un nombre de lignes est demandé ({limit} au plus).
 - Tous les filtres s'appliquent ensemble (ET). Une demande impossible à exprimer ainsi est un "refuse".
 - Dis dans "message" les choix que tu as faits à la place de l'utilisateur, avec les libellés, jamais les noms techniques.

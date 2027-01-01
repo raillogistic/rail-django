@@ -74,6 +74,10 @@ The AI knows nothing of your business except what the source tells it:
 « Améliorer la demande » rewrites the user's text with the vocabulary of the sources. It runs
 nothing, and counts as one question.
 
+A report grouped by month, quarter or year can show the periods as columns (`"pivot":
+"date.month"`), followed by the total and the average per period. Periods without any record
+count as zero; those before the first or after the last one are not counted.
+
 ## Rules a source must follow
 
 The startup stops when one is broken:
