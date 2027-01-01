@@ -16,10 +16,17 @@ DEFAULTS = {
     "questions_per_hour": 20,
     "runs_per_minute": 30,
     "saved_per_user": 200,
+    "allow_value_inspection": False,
 }
 
 # Only safe runtime values may come from a dynamic settings_provider (never callables).
-DYNAMIC_KEYS = frozenset({"time_zone", "questions_per_hour", "runs_per_minute", "saved_per_user"})
+DYNAMIC_KEYS = frozenset({
+    "time_zone",
+    "questions_per_hour",
+    "runs_per_minute",
+    "saved_per_user",
+    "allow_value_inspection",
+})
 
 
 def assistant_setting(name: str) -> Any:

@@ -225,7 +225,7 @@ def test_an_empty_report_says_which_filter_matches_nothing():
         {"field": "name"}, [{"field": "cost_price", "op": "gt", "value": 1}], [{"field": "name__regex", "op": "eq", "value": "(a+)+$"}],
         [{"field": "name", "op": "regex", "value": ".*"}], [{"field": "name", "op": "gt", "value": "a"}], [{"field": "name", "op": ["eq"], "value": "a"}],
         [{"field": "name", "op": "eq", "value": {"F": "cost_price"}}], [{"field": "name", "op": "eq", "value": "a\x00"}], [{"field": "name", "op": "eq", "value": "a" * 201}],
-        [{"field": "name", "op": "eq", "value": ""}], [{"field": "name", "op": "in", "value": ["a"] * 51}], [{"field": "name", "op": "in", "value": []}],
+        [{"field": "name", "op": "eq", "value": ""}], [{"field": "name", "op": "in", "value": ["a"] * 251}], [{"field": "name", "op": "in", "value": []}],
         [{"field": "price", "op": "gt", "value": "NaN"}], [{"field": "price", "op": "gt", "value": "1e999"}], [{"field": "price", "op": "gt", "value": True}],
         [{"field": "price", "op": "between", "value": [5]}], [{"field": "price", "op": "between", "value": [9, 5]}], [{"field": "created", "op": "eq", "value": "hier"}],
         [{"field": "created", "op": "gt", "value": "9999-12-31"}], [{"field": "created", "op": "lt", "value": "0001-01-01"}],
@@ -622,4 +622,56 @@ def test_from_model_and_unlisted_model_fields():
             code="bad_ignore", title="Bad", model=Product, scopes=("shop",), access=lambda user: True,
             fields=("name",),
             ignored_fields=("does_not_exist",),
+        ))
+
+
+def test_value_inspection_resolves_synonyms_safely_and_enforces_opt_in(settings):
+    register_source(ReportSource.from_model(
+        code="items_inspect", title="Articles", model=Product, scopes=("shop",), access=lambda user: True,
+        fields=("name", "price", ("category", "category__name")),
+        ignored_fields=("cost_price", "inventory_count"),
+        inspectable_fields=("name", "category"),
+    ))
+    user = person("ann")
+
+    # Disabled by default: an inspect action is refused and retried.
+    answers.extend([
+        {"action": "inspect", "source": "items_inspect", "fields": ["name"]},
+        {"action": "report", "message": "Fallback.", "title": "Tous", "spec": {"source": "items_inspect", "columns": ["name"]}},
+    ])
+    reply = assistant(user).ask("tous les articles")
+    assert reply["action"] == "report"
+    assert "n'est pas activée" in received[-1][-1]["content"]
+
+    # Enabled: inspect returns only visible distinct labels (never SECRET), then builds the final report.
+    settings.RAIL_DJANGO_REPORTING["assistant"]["allow_value_inspection"] = True
+    received.clear()
+    answers.extend([
+        {"action": "inspect", "source": "items_inspect", "fields": ["name"], "filters": [{"field": "category", "op": "eq", "value": "Outils"}]},
+        {
+            "action": "report",
+            "message": "Voici les fixations.",
+            "title": "Fixations",
+            "spec": {
+                "source": "items_inspect",
+                "columns": ["name"],
+                "measures": [{"function": "sum", "field": "price"}],
+                "filters": [{"field": "name", "op": "in", "value": ["Vis", "Clou"]}],
+            },
+        },
+    ])
+    reply = assistant(user).ask("total des fixations")
+    assert reply["action"] == "report"
+    assert len(received) == 2
+    inspected_msg = received[1][-1]["content"]
+    assert "Vis" in inspected_msg and "Clou" in inspected_msg and SECRET not in inspected_msg
+    assert reply["result"]["total"][1] == "30.30"
+
+    # Non-inspectable (numeric/price) fields cannot be inspected.
+    with pytest.raises(ImproperlyConfigured, match="only text fields"):
+        register_source(ReportSource.from_model(
+            code="bad_inspect", title="Bad", model=Product, scopes=("shop",), access=lambda user: True,
+            fields=("name", "price"),
+            ignored_fields=("cost_price", "inventory_count"),
+            inspectable_fields=("price",),
         ))

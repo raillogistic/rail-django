@@ -23,7 +23,7 @@ from ..models import ReportingSavedQuery
 from ..types import ReportingError
 from .config import assistant_provider, assistant_setting
 from .prompt import build_improve_messages, build_messages
-from .runner import empty_reason, run_spec
+from .runner import empty_reason, inspect_values, run_spec
 from .sources import allowed_sources
 from .spec import MAX_LIMIT, describe, validate_spec
 
@@ -33,6 +33,7 @@ MAX_QUESTION = 1000
 MAX_HISTORY = 10
 MAX_TITLE = 140
 IMPROVED_QUESTION = 600  # asked of the AI; up to MAX_QUESTION is accepted
+MAX_INSPECT_STEPS = 2
 BUSY_SECONDS = 300  # frees the place quickly if the server stops mid-question (timeout is 180s)
 NOT_FOUND = "Cet état n'existe pas."
 
@@ -108,6 +109,7 @@ class ReportAssistant:
     def state(self) -> dict:
         return {
             "enabled": bool(self.sources) and assistant_provider() is not None,
+            "valueInspectionEnabled": bool(assistant_setting("allow_value_inspection")),
             "sources": [source.title for source in self.sources.values()],
             "sourceDetails": [
                 {
@@ -143,7 +145,9 @@ class ReportAssistant:
     def ask(self, question: Any, history: Any = None, current: Any = None) -> dict:
         """Build the report asked for, or return the AI's question or refusal."""
         provider, request = self._request(question, history, current)
-        return self._exchange(provider, "report_assistant.ask", request[0], build_messages(self.sources, self.user, *request), self._read)
+        allow_inspection = bool(assistant_setting("allow_value_inspection"))
+        messages = build_messages(self.sources, self.user, *request, allow_inspection=allow_inspection)
+        return self._exchange(provider, "report_assistant.ask", request[0], messages, self._read, allow_inspection=allow_inspection)
 
     def improve(self, question: Any, history: Any = None, current: Any = None) -> dict:
         """Reword the question with the vocabulary of the sources. Nothing is run."""
@@ -173,33 +177,79 @@ class ReportAssistant:
         zone = ZoneInfo(assistant_setting("time_zone") or settings.TIME_ZONE)
         return provider, (question, history, current, timezone.localdate(timezone=zone))
 
-    def _exchange(self, provider: Callable[[list[dict]], dict], action: str, question: str, messages: list[dict], read: Callable[[Any], dict]) -> dict:
+    def _exchange(
+        self,
+        provider: Callable[[list[dict]], dict],
+        action: str,
+        question: str,
+        messages: list[dict],
+        read: Callable[[Any], dict],
+        *,
+        allow_inspection: bool = False,
+    ) -> dict:
         """Call the AI and check its answer, one question at a time for each user."""
         with self._question():
-            return self._converse(provider, action, question, messages, read)
+            return self._converse(provider, action, question, messages, read, allow_inspection=allow_inspection)
 
-    def _converse(self, provider: Callable[[list[dict]], dict], action: str, question: str, messages: list[dict], read: Callable[[Any], dict]) -> dict:
-        """A refused answer gets one chance to be corrected."""
-        for attempt in (1, 2):
+    def _converse(
+        self,
+        provider: Callable[[list[dict]], dict],
+        action: str,
+        question: str,
+        messages: list[dict],
+        read: Callable[[Any], dict],
+        *,
+        allow_inspection: bool = False,
+    ) -> dict:
+        """Supports up to ``MAX_INSPECT_STEPS`` label-inspection turns and 1 validation retry."""
+        inspects_used = 0
+        retries_used = 0
+        for _turn in range(MAX_INSPECT_STEPS + 3):
             try:
                 answer = provider(messages)
             except Exception as exc:
                 logger.exception("Report assistant: the AI did not answer")
                 raise ReportingError("L'IA n'a pas répondu. Réessayez dans un instant.") from exc
             try:
+                if isinstance(answer, dict) and answer.get("action") == "inspect":
+                    if not allow_inspection:
+                        raise ReportingError("La consultation des valeurs n'est pas activée.")
+                    if inspects_used >= MAX_INSPECT_STEPS:
+                        raise ReportingError("Limite d'inspections atteinte : réponds maintenant avec 'report', 'question' ou 'refuse'.")
+                    inspected = inspect_values(answer, self.user, self.scope, self.sources)
+                    inspects_used += 1
+                    self._audit(
+                        "report_assistant.inspect",
+                        source=inspected["source"],
+                        fields=inspected["fields"],
+                        count=inspected["count"],
+                        truncated=inspected["truncated"],
+                    )
+                    messages = [
+                        *messages,
+                        {"role": "assistant", "content": json.dumps(answer, ensure_ascii=False, default=str)[:2000]},
+                        {
+                            "role": "user",
+                            "content": "Valeurs distinctes trouvées (libellés uniquement) : "
+                            + json.dumps(inspected, ensure_ascii=False)
+                            + "\nConstruis maintenant l'état final (\"action\": \"report\") ou affine avec une dernière inspection si nécessaire.",
+                        },
+                    ]
+                    continue
                 reply = read(answer)
                 self._audit(action, question=question, answer=reply.get("action") or reply.get("question"), spec=reply.get("spec"))
                 return reply
             except ReportingError as error:
                 self._audit("report_assistant.refused", EventType.QUERY_VALIDATION_FAILED, question=question, reason=str(error))
-                if attempt == 2:
+                retries_used += 1
+                if retries_used >= 2:
                     raise ReportingError(f"Je n'ai pas réussi à traiter cette demande. {error}") from error
                 messages = [
                     *messages,
                     {"role": "assistant", "content": json.dumps(answer, ensure_ascii=False, default=str)[:4000]},
                     {"role": "user", "content": f"Réponse refusée : {error} Corrige et renvoie tout l'objet JSON."},
                 ]
-        raise AssertionError("unreachable")
+        raise ReportingError("Je n'ai pas réussi à traiter cette demande.")
 
     def _read(self, answer: Any) -> dict:
         if not isinstance(answer, dict) or answer.get("action") not in ("report", "question", "refuse"):

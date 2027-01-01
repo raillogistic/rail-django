@@ -44,6 +44,8 @@ class SourceField:
     is_model_path: bool = True
     # Optional: who may read this column, when fewer people than its source.
     access: Optional[Callable[[Any], bool]] = None
+    # Opt-in: allows authorized/local AI to inspect DISTINCT text labels (never amounts/secrets).
+    inspectable: bool = False
 
 
 @dataclass(frozen=True)
@@ -91,10 +93,12 @@ class ReportSource:
         ignored_fields: tuple[str, ...] = (),
         field_labels: Optional[dict[str, str]] = None,
         field_help: Optional[dict[str, str]] = None,
+        inspectable_fields: tuple[str, ...] = (),
     ) -> "ReportSource":
         """Build a source from explicit field names/paths, inheriting model metadata."""
         labels = field_labels or {}
         helps = field_help or {}
+        inspectable_set = set(inspectable_fields)
         resolved_fields: list[SourceField] = []
         for entry in fields:
             if isinstance(entry, SourceField):
@@ -108,6 +112,7 @@ class ReportSource:
                         choices=entry.choices,
                         is_model_path=entry.is_model_path,
                         access=entry.access,
+                        inspectable=entry.inspectable or entry.name in inspectable_set,
                     )
                 )
                 continue
@@ -122,7 +127,13 @@ class ReportSource:
                 raise ImproperlyConfigured(f"{code}: '{path}' is not a model field; use SourceField with kind for computed columns.")
             label = labels.get(name) or _default_label(column)
             help_text = helps.get(name) or str(getattr(column, "help_text", "") or "").strip()
-            resolved_fields.append(SourceField(name=name, label=label, path=path, help=help_text))
+            resolved_fields.append(
+                SourceField(name=name, label=label, path=path, help=help_text, inspectable=name in inspectable_set)
+            )
+        declared_names = {item.name for item in resolved_fields}
+        unknown_inspectable = inspectable_set - declared_names
+        if unknown_inspectable:
+            raise ImproperlyConfigured(f"{code}: unknown field(s) in `inspectable_fields`: {sorted(unknown_inspectable)}.")
         return cls(
             code=code,
             title=title,
@@ -209,10 +220,12 @@ def _resolve(source: ReportSource, item: SourceField) -> SourceField:
     choices = item.choices or (tuple(column.flatchoices) if column is not None and kind == "choice" else ())
     if kind not in KINDS or (kind == "choice" and not choices):
         raise ImproperlyConfigured(f"{source.code}: invalid kind for '{item.name}'.")
+    if item.inspectable and kind != "text":
+        raise ImproperlyConfigured(f"{source.code}: only text fields may be inspectable ('{item.name}' is {kind}).")
     return SourceField(
         name=item.name, label=item.label, path=path, kind=kind, help=item.help,
         choices=tuple((value, str(text)) for value, text in choices), is_model_path=column is not None,
-        access=item.access,
+        access=item.access, inspectable=bool(item.inspectable),
     )
 
 

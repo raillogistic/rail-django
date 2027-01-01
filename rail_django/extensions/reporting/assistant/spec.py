@@ -20,7 +20,7 @@ from .sources import DATES, NUMERIC, ReportSource, SourceField, allowed_sources,
 MAX_COLUMNS = 12
 MAX_MEASURES = 8
 MAX_FILTERS = 20
-MAX_LIST = 50
+MAX_LIST = 250
 MAX_TEXT = 200
 MAX_LIMIT = 5000
 

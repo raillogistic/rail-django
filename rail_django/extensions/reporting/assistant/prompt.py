@@ -14,7 +14,23 @@ from typing import Any
 
 from ..types import ReportingError
 from .sources import ReportSource, readable_fields
-from .spec import DATES, FUNCTIONS, GRAINS, MAX_LIMIT, OPERATORS, PERIODS, validate_spec
+from .spec import DATES, FUNCTIONS, GRAINS, MAX_LIMIT, MAX_LIST, OPERATORS, PERIODS, validate_spec
+
+INSPECT_RULES = """
+Consultation des libellés autorisée (action "inspect") :
+Tu peux aussi répondre par :
+{{"action": "inspect", "source": "code", "fields": ["colonne"] (1 à 3 colonnes), "filters": [...]}}
+Utilise "inspect" (au plus 2 fois) avant "report" dès que l'utilisateur :
+- emploie un synonyme ou terme générique (« PC » → « Ordinateur », « câbles » → RJ45/HDMI/USB/alimentation/cordon...),
+- demande une notion sémantique transversale absente d'une colonne (« consommables », « matériel informatique », « pièces d'usure »...),
+- cite une structure, un tiers ou un article dont le libellé exact est incertain.
+Règles d'inspection :
+- Seules les colonnes marquées [consultable] peuvent figurer dans "fields" (jamais de montants ni de dates).
+- Mets dans "filters" UNIQUEMENT les filtres sûrs (statut, période, structure). Ne mets JAMAIS le mot-clé incertain (« pc », « câble », « consommable ») dans les filtres d'inspection, sinon tu raterais les synonymes (« Ordinateur », « Ramette papier », « Toner »...).
+- Pour une question sur un produit, une famille d'articles (« PC », « câbles », « pneus »...) ou une classification (« consommables », « pièces d'usure »...), inclus TOUJOURS "description" dans "fields" (ex. ["category", "description"]) afin de lire les vrais libellés d'articles — ne te limite pas aux seules catégories.
+- Dès que tu reçois les valeurs distinctes, lis chaque "description" et sélectionne TOUTES celles qui correspondent au sens métier demandé en ÉCARTANT les faux positifs (ex. « Kit visserie pour montage PC » n'est pas un PC ; « Testeur de câble » et « Serre-câbles » ne sont pas des câbles ; un « Serveur » ou une « Imprimante » n'est pas un consommable, alors que papier/toner/cartouche/visserie/filtres/plaquettes le sont).
+- Construis ensuite "action": "report" avec un filtre EXACT "op": "in" (jusqu'à {max_list} valeurs) ou "op": "eq" sur les libellés retenus — ne retombe pas sur un "contains" générique qui inclurait des faux positifs ou raterait des synonymes.
+- Si "truncated": true, inspecte d'abord ["lot", "category"], puis inspecte ["description"] filtré sur les catégories pertinentes."""
 
 RULES = """Tu aides un utilisateur à construire un état (rapport) à partir de données listées ci-dessous.
 Tu réponds uniquement par un objet JSON, en français, sans aucun autre texte :
@@ -81,7 +97,7 @@ Données disponibles :
 {catalog}"""
 
 
-def describe_sources(sources: dict[str, ReportSource], user: Any) -> str:
+def describe_sources(sources: dict[str, ReportSource], user: Any, *, allow_inspection: bool = False) -> str:
     lines = []
     for source in sources.values():
         lines.append(f"\n## {source.code} : {source.title}" + (f". {source.description}" if source.description else ""))
@@ -91,7 +107,8 @@ def describe_sources(sources: dict[str, ReportSource], user: Any) -> str:
             details = f" {item.help}" if item.help else ""
             if item.choices:
                 details += " Codes : " + ", ".join(f"{json.dumps(value)}={label}" for value, label in item.choices)
-            lines.append(f"- {item.name} ({item.kind}) : {item.label}.{details}")
+            tag = " [consultable]" if allow_inspection and item.inspectable else ""
+            lines.append(f"- {item.name} ({item.kind}){tag} : {item.label}.{details}")
         examples = [
             f"- « {request} » : {json.dumps({key: value for key, value in form.items() if value}, ensure_ascii=False)}"
             for request, form in _examples(source, user)
@@ -129,13 +146,25 @@ def build_improve_messages(
     return [{"role": "system", "content": rules}, _request(question, history, current)]
 
 
-def build_messages(sources: dict[str, ReportSource], user: Any, question: str, history: list[dict], current: dict | None, today: date) -> list[dict]:
+def build_messages(
+    sources: dict[str, ReportSource],
+    user: Any,
+    question: str,
+    history: list[dict],
+    current: dict | None,
+    today: date,
+    *,
+    allow_inspection: bool = False,
+) -> list[dict]:
     rules = RULES.format(
         grains=", ".join(f".{grain}" for grain in GRAINS), functions=", ".join(FUNCTIONS), limit=MAX_LIMIT,
         operators=" ; ".join(f"{kind} = {', '.join(sorted(ops))}" for kind, ops in OPERATORS.items() if kind not in DATES)
         + f" ; date et datetime = {', '.join(sorted(OPERATORS['date']))}",
-        periods=", ".join(PERIODS), today=today.isoformat(), catalog=describe_sources(sources, user),
+        periods=", ".join(PERIODS), today=today.isoformat(),
+        catalog=describe_sources(sources, user, allow_inspection=allow_inspection),
     )
+    if allow_inspection:
+        rules = f"{rules}\n{INSPECT_RULES.format(max_list=MAX_LIST)}"
     return [{"role": "system", "content": rules}, _request(question, history, current)]
 
 

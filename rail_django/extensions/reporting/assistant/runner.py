@@ -18,7 +18,7 @@ from django.utils import timezone
 
 from ..types import ReportingError
 from .config import assistant_setting
-from .spec import GRAINS, MAX_LIMIT, Column, Condition, Spec, condition_text, period_bounds
+from .spec import GRAINS, MAX_LIMIT, MAX_LIST, Column, Condition, Spec, condition_text, period_bounds, validate_spec
 
 logger = logging.getLogger(__name__)
 
@@ -298,4 +298,65 @@ def run_spec(spec: Spec, user: Any, *, maximum: int = PREVIEW_ROWS) -> dict:
     }
 
 
-__all__ = ["PREVIEW_ROWS", "empty_reason", "run_spec"]
+def inspect_values(
+    raw: Any,
+    user: Any,
+    scope: str,
+    sources: dict[str, Any],
+    *,
+    maximum: int = MAX_LIST,
+) -> dict:
+    """Return DISTINCT non-empty text labels for 1–2 inspectable fields under the caller's rights."""
+    if not isinstance(raw, dict):
+        raise ReportingError("Demande d'inspection invalide.")
+    unknown = set(raw) - {"action", "source", "fields", "filters", "message"}
+    if unknown or not isinstance(raw.get("source"), str):
+        raise ReportingError("Demande d'inspection invalide.")
+    field_names = raw.get("fields")
+    if not isinstance(field_names, list) or not (1 <= len(field_names) <= 3) or not all(isinstance(f, str) for f in field_names):
+        raise ReportingError("L'inspection attend 1 à 3 colonnes consultables.")
+    source = sources.get(raw["source"])
+    if source is None:
+        raise ReportingError(f"Données : « {raw['source']} » n'est pas disponible.")
+    from .sources import readable_fields
+
+    readable = readable_fields(source, user)
+    for name in field_names:
+        item = readable.get(name)
+        if item is None or not item.inspectable:
+            raise ReportingError(f"La colonne « {name} » ne peut pas être consultée.")
+    spec = validate_spec(
+        {"source": source.code, "columns": field_names, "filters": raw.get("filters") or []},
+        user,
+        scope,
+        sources,
+    )
+    queryset = _rows_of(spec, user)
+    paths = [col.field.path for col in spec.columns]
+    non_empty = Q()
+    for path in paths:
+        non_empty |= (~Q(**{f"{path}__isnull": True}) & ~Q(**{f"{path}__exact": ""}))
+    queryset = queryset.filter(non_empty)
+    try:
+        with _read_only(queryset.db):
+            found = list(queryset.values_list(*paths).distinct().order_by(*paths)[: maximum + 1])
+    except OperationalError as exc:
+        logger.warning("Report assistant: inspect stopped (%s)", exc)
+        raise ReportingError("La consultation des valeurs est trop lourde. Ajoutez un filtre.") from exc
+    except DatabaseError as exc:
+        logger.exception("Report assistant: inspect failed")
+        raise ReportingError("Les valeurs n'ont pas pu être consultées.") from exc
+
+    truncated = len(found) > maximum
+    trimmed = found[:maximum]
+    values = [row[0] for row in trimmed] if len(paths) == 1 else [list(row) for row in trimmed]
+    return {
+        "source": source.code,
+        "fields": field_names,
+        "values": values,
+        "count": len(values),
+        "truncated": truncated,
+    }
+
+
+__all__ = ["PREVIEW_ROWS", "empty_reason", "inspect_values", "run_spec"]
