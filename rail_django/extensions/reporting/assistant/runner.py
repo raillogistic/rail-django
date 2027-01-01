@@ -1,0 +1,196 @@
+"""Run a checked report form, with the rights of the person who asks."""
+
+from __future__ import annotations
+
+import logging
+from contextlib import contextmanager
+from datetime import datetime, time, timedelta
+from decimal import Decimal
+from typing import Any
+from zoneinfo import ZoneInfo
+
+from django.conf import settings
+from django.db import DatabaseError, OperationalError, connections, transaction
+from django.db.models import Avg, Count, F, Max, Min, Q, Sum
+from django.db.models.functions import TruncDay, TruncMonth, TruncQuarter, TruncYear
+from django.utils import timezone
+
+from ..types import ReportingError
+from .config import assistant_setting
+from .spec import Column, Condition, Spec, period_bounds
+
+logger = logging.getLogger(__name__)
+
+PREVIEW_ROWS = 200
+TIMEOUT_MS = 10_000
+_TRUNC = {"day": TruncDay, "month": TruncMonth, "quarter": TruncQuarter, "year": TruncYear}
+_AGGREGATES = {"sum": Sum, "avg": Avg, "min": Min, "max": Max}
+_LOOKUPS = {"eq": "exact", "in": "in", "gt": "gt", "gte": "gte", "lt": "lt", "lte": "lte", "contains": "icontains", "starts_with": "istartswith"}
+
+
+def _zone() -> ZoneInfo:
+    """Days are those of the users, not of the server."""
+    return ZoneInfo(assistant_setting("time_zone") or settings.TIME_ZONE)
+
+
+def _day_range(path: str, kind: str, first: Any, last: Any) -> Q:
+    """Days ``first`` to ``last`` included; None leaves a side open."""
+    zone, condition = _zone(), Q()
+    if kind == "datetime":
+        first = datetime.combine(first, time.min, zone) if first else None
+        if last:
+            return Q(**{f"{path}__lt": datetime.combine(last + timedelta(days=1), time.min, zone)}) & (
+                Q(**{f"{path}__gte": first}) if first else condition
+            )
+    if first:
+        condition &= Q(**{f"{path}__gte": first})
+    if last:
+        condition &= Q(**{f"{path}__lte": last})
+    return condition
+
+
+def _q(condition: Condition, path: str) -> Q:
+    target, op, value = condition.target, condition.op, condition.value
+    if op == "is_empty":
+        empty = Q(**{f"{path}__isnull": True})
+        if target.kind == "text" or (target.kind == "choice" and isinstance(target.choices[0][0], str)):
+            empty |= Q(**{f"{path}__exact": ""})
+        return empty if value else ~empty
+    if op == "ne":
+        return ~Q(**{f"{path}__exact": value})
+    if target.kind in ("date", "datetime"):
+        one_day = timedelta(days=1)
+        if op == "period":
+            first, last = period_bounds(value, timezone.localdate(timezone=_zone()))
+        elif op == "between":
+            first, last = value
+        else:
+            first = {"eq": value, "gte": value, "gt": value + one_day}.get(op)
+            last = {"eq": value, "lte": value, "lt": value - one_day}.get(op)
+        return _day_range(path, target.kind, first, last)
+    if op == "between":
+        return Q(**{f"{path}__gte": value[0], f"{path}__lte": value[1]})
+    return Q(**{f"{path}__{_LOOKUPS[op]}": value})
+
+
+def _expression(column: Column) -> Any:
+    if not column.grain:
+        return F(column.field.path)
+    options = {"tzinfo": _zone()} if column.field.kind == "datetime" else {}
+    return _TRUNC[column.grain](column.field.path, **options)
+
+
+def _rows_of(spec: Spec, user: Any) -> Any:
+    """The records this user may see, filtered."""
+    source, model = spec.source, spec.source.model
+    # A visibility rule may join several tables and repeat a record: keep only its key,
+    # or every total would be multiplied.
+    visible = model.filter_reporting_queryset(model._default_manager.all(), user)
+    queryset = model._default_manager.filter(pk__in=visible.order_by().values("pk"))
+    if source.annotate:
+        queryset = source.annotate(queryset, user)
+    for condition in spec.filters:
+        queryset = queryset.filter(_q(condition, condition.target.path))
+    return queryset.order_by()
+
+
+@contextmanager
+def _read_only(alias: str):
+    """Time limit and, on PostgreSQL, a transaction the database itself keeps read-only."""
+    with transaction.atomic(using=alias):
+        if connections[alias].vendor == "postgresql":
+            with connections[alias].cursor() as cursor:
+                cursor.execute(f"SET LOCAL statement_timeout = {TIMEOUT_MS}")
+                cursor.execute("SET LOCAL transaction_read_only = on")
+        yield
+        # Nothing to keep; it also puts both settings back for the caller's transaction.
+        transaction.set_rollback(True, using=alias)
+
+
+def _fetch(spec: Spec, user: Any, maximum: int) -> list[dict]:
+    queryset = _rows_of(spec, user)
+    # Short names of ours: a label can never collide with a column of the table.
+    names = {item.key: f"r{index}" for index, item in enumerate([*spec.columns, *spec.measures])}
+    selected = {names[column.key]: _expression(column) for column in spec.columns}
+    measures = {
+        names[m.key]: _AGGREGATES[m.function](m.field.path) if m.field else Count("pk") for m in spec.measures
+    }
+    if measures and not selected:
+        with _read_only(queryset.db):
+            rows = [queryset.aggregate(**measures)]
+    else:
+        queryset = queryset.values(**selected)
+        if measures:
+            queryset = queryset.annotate(**measures)
+        for condition in spec.having:
+            queryset = queryset.filter(_q(condition, names[condition.target.key]))
+        sort = spec.sort or [(m.key, True) for m in spec.measures[:1]]
+        ordering = [F(names[key]).desc(nulls_last=True) if desc else F(names[key]).asc(nulls_last=True) for key, desc in sort]
+        # A complete order, so the same report is always cut at the same row.
+        ordering += [names[c.key] for c in spec.columns if c.key not in dict(sort)] + ([] if measures else ["pk"])
+        with _read_only(queryset.db):
+            rows = list(queryset.order_by(*ordering)[:maximum])
+    return [{key: row[name] for key, name in names.items()} for row in rows]
+
+
+def _display(value: Any, item: Any) -> Any:
+    """Labels instead of codes, local dates, two decimals."""
+    if value is None:
+        return None
+    grain = getattr(item, "grain", "")
+    if isinstance(value, datetime):
+        value = timezone.localtime(value, _zone()).replace(tzinfo=None, microsecond=0) if timezone.is_aware(value) else value
+        if grain:
+            value = value.date()
+    if grain and grain != "day":
+        return {"month": f"{value:%Y-%m}", "quarter": f"{value:%Y} T{(value.month + 2) // 3}", "year": f"{value:%Y}"}[grain]
+    if item.kind == "choice":
+        return dict(item.field.choices).get(value, value)
+    if isinstance(value, float) or item.kind == "money" or getattr(item, "function", "") == "avg":
+        return Decimal(str(value)).quantize(Decimal("0.01"))
+    return value
+
+
+def _total(spec: Spec, rows: list[list]) -> list | None:
+    """Sum of the amounts shown; none when they must not be added together."""
+    items = [*spec.columns, *spec.measures]
+    if len(rows) < 2:
+        return None
+    if spec.source.always_group_by:
+        forced_indices = [
+            i for i, item in enumerate(items)
+            if item in spec.columns and item.field.name in spec.source.always_group_by
+        ]
+        # Allow totals when every row shares a single forced group value (e.g., all DZD).
+        if not forced_indices or len({tuple(row[i] for i in forced_indices) for row in rows}) > 1:
+            return None
+    summed = [
+        item.function in ("sum", "count") if item in spec.measures else not spec.measures and item.kind == "money" for item in items
+    ]
+    return [sum(row[i] or 0 for row in rows) if add else None for i, add in enumerate(summed)] if any(summed) else None
+
+
+def run_spec(spec: Spec, user: Any, *, maximum: int = PREVIEW_ROWS) -> dict:
+    """Return the columns, rows and total of a report, at most ``maximum`` rows."""
+    wanted = min(spec.limit or maximum, maximum)
+    try:
+        # One row more tells whether something was left out.
+        found = _fetch(spec, user, wanted + 1)
+    except OperationalError as exc:
+        logger.warning("Report assistant: query stopped (%s)", exc)
+        raise ReportingError("Cette demande est trop lourde. Ajoutez un filtre, par exemple une période.") from exc
+    except DatabaseError as exc:
+        logger.exception("Report assistant: query failed")
+        raise ReportingError("Cet état n'a pas pu être calculé.") from exc
+    items = [*spec.columns, *spec.measures]
+    rows = [[_display(row[item.key], item) for item in items] for row in found[:wanted]]
+    truncated = len(found) > wanted and wanted != spec.limit
+    return {
+        "columns": [{"key": item.key, "label": item.label, "kind": item.kind} for item in items],
+        "rows": rows,
+        "total": None if truncated else _total(spec, rows),
+        "truncated": truncated,
+    }
+
+
+__all__ = ["PREVIEW_ROWS", "run_spec"]

@@ -12,6 +12,7 @@ from .report import ReportingReport, ReportingReportBlock
 from .export_job import ReportingExportJob
 from .template import ReportingVisualizationTemplate
 from .schedule import ReportingSchedule
+from .saved_query import ReportingSavedQuery
 
 
 __all__ = [
@@ -22,5 +23,6 @@ __all__ = [
     "ReportingExportJob",
     "ReportingVisualizationTemplate",
     "ReportingSchedule",
+    "ReportingSavedQuery",
 ]
 

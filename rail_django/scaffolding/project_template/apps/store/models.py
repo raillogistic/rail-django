@@ -171,6 +171,11 @@ class Product(models.Model):
             },
         }
 
+    @classmethod
+    def filter_reporting_queryset(cls, queryset, user):
+        """The catalog is the same for everyone who may read it."""
+        return queryset
+
     @property
     def order_items_count(self) -> int:
         return self.order_items.count()
@@ -322,6 +327,13 @@ class Order(models.Model):
 
     def __str__(self) -> str:
         return str(self.order_number)
+
+    @classmethod
+    def filter_reporting_queryset(cls, queryset, user):
+        """Rows a report may use: same rule as `can_access_order`."""
+        if user.is_superuser or user.is_staff:
+            return queryset
+        return queryset.filter(models.Q(created_by=user) | models.Q(assigned_to=user))
 
     @property
     def balance_due(self) -> Decimal:

@@ -18,7 +18,8 @@ from django.db.models.signals import post_delete, post_migrate, post_save
 logger = logging.getLogger(__name__)
 
 _SYSTEM_EXCLUDED_APPS = {"admin", "contenttypes", "sessions"}
-_SYSTEM_EXCLUDED_MODEL_NAMES = {"logentry"}
+# reportingsavedquery: private reports, only reachable through their owner (report assistant).
+_SYSTEM_EXCLUDED_MODEL_NAMES = {"logentry", "reportingsavedquery"}
 
 
 class SchemaBuilderCore:

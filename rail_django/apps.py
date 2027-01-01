@@ -53,6 +53,11 @@ class AppConfig(AppConfig):
         except Exception as exc:
             logger.debug("Failed to register existing Excel templates: %s", exc)
 
+        # Each app's `report_sources.py`. An unsafe source must stop the startup.
+        from django.utils.module_loading import autodiscover_modules
+
+        autodiscover_modules("report_sources")
+
         if getattr(settings, "RAIL_DJANGO_DISCOVER_SCHEMAS_ON_STARTUP", False):
             try:
                 from rail_django.core.registry import schema_registry

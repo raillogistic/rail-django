@@ -1192,6 +1192,21 @@ Turn your Django models into analytical datasets without writing SQL or Graphene
     - `stddev` / `variance`: Statistical analysis.
     - **Full Text Search:** The "quick search" box uses native Postgres vector search instead of slow `LIKE` queries.
 
+### AI Report Assistant
+
+Users ask for a report in plain language, review it, save it and export it to Excel.
+The AI only fills in a form; the server checks it and runs it with the user's own rights.
+It is wired by default and stays hidden until you configure a model:
+
+1. Set `AI_BASE_URL`, `AI_MODEL` and `AI_API_KEY` in your `.env` file (any OpenAI-compatible
+   server). To call another service, edit `root/report_ai.py`.
+2. Declare what may be read in `<app>/report_sources.py`. `apps/store/report_sources.py` is a
+   working example, active once `store` is in `INSTALLED_APPS`.
+3. Run `python manage.py migrate` and place `<ReportAssistant scope="store" />` (rail-react)
+   in a page.
+
+Rules and protections: `docs/extensions/report-assistant.md`.
+
 ### Health Monitoring
 
 Expose a health check for Kubernetes or Load Balancers.

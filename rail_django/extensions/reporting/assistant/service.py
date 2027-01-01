@@ -1,0 +1,283 @@
+"""Ask, run, save: every path goes through ``validate_spec`` with the current user's rights."""
+
+from __future__ import annotations
+
+import json
+import logging
+import time
+from contextlib import contextmanager
+from datetime import date, datetime
+from decimal import Decimal
+from typing import Any, Callable, Iterator, Optional
+from zoneinfo import ZoneInfo
+
+from django.conf import settings
+from django.contrib.auth import get_user_model
+from django.db import connections, router, transaction
+from django.utils import timezone
+
+from rail_django.security import EventType, security
+from rail_django.utils.cache import shared_cache
+
+from ..models import ReportingSavedQuery
+from ..types import ReportingError
+from .config import assistant_provider, assistant_setting
+from .prompt import build_improve_messages, build_messages
+from .runner import run_spec
+from .sources import allowed_sources
+from .spec import MAX_LIMIT, describe, validate_spec
+
+logger = logging.getLogger(__name__)
+
+MAX_QUESTION = 1000
+MAX_HISTORY = 10
+MAX_TITLE = 140
+IMPROVED_QUESTION = 600  # asked of the AI; up to MAX_QUESTION is accepted
+BUSY_SECONDS = 300  # frees the place quickly if the server stops mid-question (timeout is 180s)
+NOT_FOUND = "Cet état n'existe pas."
+
+
+def _text(value: Any, maximum: int) -> str:
+    # Half a character (« \ud800 ») is refused by the database: drop it.
+    return value.replace("\x00", "").encode("utf-8", "ignore").decode().strip()[:maximum] if isinstance(value, str) else ""
+
+
+def _json(value: Any) -> Any:
+    """Amounts travel as text: a float would round the large ones."""
+    if isinstance(value, Decimal):
+        return str(value)
+    return value.isoformat() if isinstance(value, (date, datetime)) else value
+
+
+class ReportAssistant:
+    """Everything one user may do in one scope."""
+
+    def __init__(self, request: Any, scope: str):
+        self.request = request
+        self.user = getattr(request, "user", None)
+        self.scope = scope if isinstance(scope, str) else ""
+        self.sources = allowed_sources(self.user, self.scope)
+
+    def _require_access(self) -> None:
+        if not self.sources:
+            raise ReportingError("Vous n'avez accès à aucune donnée pour ces états.")
+
+    def _audit(self, action: str, event: EventType = EventType.DATA_READ, **context: Any) -> None:
+        security.emit(event, request=self.request, action=action, resource_type="report_assistant", resource_name=self.scope, context=context)
+
+    @contextmanager
+    def _one_at_a_time(self) -> Iterator[Any]:
+        """Hold this user's row: a cache shared through files cannot count parallel requests."""
+        users = get_user_model()._base_manager
+        with transaction.atomic(using=router.db_for_write(users.model)):
+            users = users.using(router.db_for_write(users.model))
+            no_key = connections[users.db].features.has_select_for_no_key_update
+            list(users.select_for_update(no_key=no_key).filter(pk=self.user.pk).values_list("pk"))
+            yield shared_cache()
+
+    def _count(self, cache: Any, name: str, maximum: int, seconds: int, message: str) -> None:
+        """Refuse what exceeds ``maximum`` per period. Call it inside ``_one_at_a_time``."""
+        key = f"rail:report_assistant:{name}:{self.user.pk}:{int(time.time() // seconds)}"
+        used = (cache.get(key) or 0) + 1
+        if used > maximum:
+            raise ReportingError(message)
+        cache.set(key, used, timeout=seconds)
+
+    def _count_run(self) -> None:
+        maximum = assistant_setting("runs_per_minute")
+        with self._one_at_a_time() as cache:
+            self._count(cache, "run", maximum, 60, f"Limite de {maximum} états par minute atteinte. Patientez un instant.")
+
+    @contextmanager
+    def _question(self) -> Iterator[None]:
+        """Count a question and hold the user's only place while the AI answers."""
+        maximum, busy = assistant_setting("questions_per_hour"), f"rail:report_assistant:busy:{self.user.pk}"
+        with self._one_at_a_time() as cache:
+            if cache.get(busy):
+                raise ReportingError("Votre demande précédente est encore en cours. Attendez sa réponse.")
+            self._count(
+                cache, "question", maximum, 3600,
+                f"Limite de {maximum} questions par heure atteinte. Réessayez plus tard ; vos états enregistrés restent disponibles.",
+            )
+            cache.set(busy, True, timeout=BUSY_SECONDS)
+        try:
+            yield
+        finally:
+            cache.delete(busy)
+
+    def state(self) -> dict:
+        return {
+            "enabled": bool(self.sources) and assistant_provider() is not None,
+            "sources": [source.title for source in self.sources.values()],
+            "saved": [self._saved_json(item) for item in self._saved()],
+        }
+
+    # --- Running ---------------------------------------------------------------------
+
+    def _result(self, raw: Any) -> dict:
+        spec = validate_spec(raw, self.user, self.scope)
+        result = run_spec(spec, self.user)
+        result["rows"] = [[_json(value) for value in row] for row in result["rows"]]
+        result["total"] = result["total"] and [_json(value) for value in result["total"]]
+        return {"spec": spec.clean, "summary": describe(spec), "result": result}
+
+    def run(self, raw: Any) -> dict:
+        self._require_access()
+        self._count_run()
+        answer = self._result(raw)
+        self._audit("report_assistant.run", spec=answer["spec"])
+        return answer
+
+    def ask(self, question: Any, history: Any = None, current: Any = None) -> dict:
+        """Build the report asked for, or return the AI's question or refusal."""
+        provider, request = self._request(question, history, current)
+        return self._exchange(provider, "report_assistant.ask", request[0], build_messages(self.sources, self.user, *request), self._read)
+
+    def improve(self, question: Any, history: Any = None, current: Any = None) -> dict:
+        """Reword the question with the vocabulary of the sources. Nothing is run."""
+        provider, request = self._request(question, history, current)
+        messages = build_improve_messages(self.sources, self.user, *request, IMPROVED_QUESTION)
+        return self._exchange(provider, "report_assistant.improve", request[0], messages, self._read_improved)
+
+    def _request(self, question: Any, history: Any, current: Any) -> tuple[Callable[[list[dict]], dict], tuple[str, list[dict], Optional[dict], date]]:
+        """Check what the page sent and resolve the provider once."""
+        self._require_access()
+        provider = assistant_provider()
+        if provider is None:
+            raise ReportingError("L'assistant n'est pas configuré.")
+        question = _text(question, MAX_QUESTION + 1)
+        if not question or len(question) > MAX_QUESTION:
+            raise ReportingError(f"Écrivez votre demande ({MAX_QUESTION} caractères au plus).")
+        history = [
+            {"demande": text, "ta_reponse": _text(item.get("answer"), MAX_QUESTION)}
+            for item in (history if isinstance(history, list) else [])[-MAX_HISTORY:]
+            if isinstance(item, dict) and (text := _text(item.get("question"), MAX_QUESTION))
+        ]
+        if current is not None:
+            try:
+                current = validate_spec(current, self.user, self.scope).clean
+            except ReportingError:
+                current = None
+        zone = ZoneInfo(assistant_setting("time_zone") or settings.TIME_ZONE)
+        return provider, (question, history, current, timezone.localdate(timezone=zone))
+
+    def _exchange(self, provider: Callable[[list[dict]], dict], action: str, question: str, messages: list[dict], read: Callable[[Any], dict]) -> dict:
+        """Call the AI and check its answer, one question at a time for each user."""
+        with self._question():
+            return self._converse(provider, action, question, messages, read)
+
+    def _converse(self, provider: Callable[[list[dict]], dict], action: str, question: str, messages: list[dict], read: Callable[[Any], dict]) -> dict:
+        """A refused answer gets one chance to be corrected."""
+        for attempt in (1, 2):
+            try:
+                answer = provider(messages)
+            except Exception as exc:
+                logger.exception("Report assistant: the AI did not answer")
+                raise ReportingError("L'IA n'a pas répondu. Réessayez dans un instant.") from exc
+            try:
+                reply = read(answer)
+                self._audit(action, question=question, answer=reply.get("action") or reply.get("question"), spec=reply.get("spec"))
+                return reply
+            except ReportingError as error:
+                self._audit("report_assistant.refused", EventType.QUERY_VALIDATION_FAILED, question=question, reason=str(error))
+                if attempt == 2:
+                    raise ReportingError(f"Je n'ai pas réussi à traiter cette demande. {error}") from error
+                messages = [
+                    *messages,
+                    {"role": "assistant", "content": json.dumps(answer, ensure_ascii=False, default=str)[:4000]},
+                    {"role": "user", "content": f"Réponse refusée : {error} Corrige et renvoie tout l'objet JSON."},
+                ]
+        raise AssertionError("unreachable")
+
+    def _read(self, answer: Any) -> dict:
+        if not isinstance(answer, dict) or answer.get("action") not in ("report", "question", "refuse"):
+            raise ReportingError("Réponse illisible.")
+        message = _text(answer.get("message"), 1000)
+        if answer["action"] != "report":
+            return {"action": answer["action"], "message": message or "Pouvez-vous préciser votre demande ?"}
+        return {"action": "report", "message": message, "title": _text(answer.get("title"), MAX_TITLE) or "Nouvel état", **self._result(answer.get("spec"))}
+
+    def _read_improved(self, answer: Any) -> dict:
+        question = _text(answer.get("question"), MAX_QUESTION + 1) if isinstance(answer, dict) else ""
+        if not question or len(question) > MAX_QUESTION:
+            raise ReportingError("Réponse vide ou trop longue.")
+        return {"question": question, "message": _text(answer.get("message"), 500)}
+
+    # --- Saved reports, private to their author ----------------------------------------
+
+    def _saved(self) -> Any:
+        return ReportingSavedQuery.objects.filter(owner_id=self.user.pk, scope=self.scope) if self.sources else ReportingSavedQuery.objects.none()
+
+    def _own(self, pk: Any) -> ReportingSavedQuery:
+        item = self._saved().filter(pk=int(pk)).first() if str(pk).isdecimal() and len(str(pk)) < 19 else None
+        if item is None:
+            raise ReportingError(NOT_FOUND)
+        return item
+
+    @staticmethod
+    def _saved_json(item: ReportingSavedQuery) -> dict:
+        return {"id": str(item.pk), "title": item.title, "question": item.question, "updatedAt": item.updated_at.isoformat()}
+
+    def open(self, pk: Any) -> dict:
+        item = self._own(pk)
+        return {**self._saved_json(item), **self.run(item.spec)}
+
+    def save(self, title: Any, raw: Any, question: Any = "", pk: Any = None) -> dict:
+        self._require_access()
+        title = _text(title, MAX_TITLE)
+        if not title:
+            raise ReportingError("Donnez un titre à l'état.")
+        item = self._own(pk) if pk else None
+        if item is None:
+            if self._saved().count() >= assistant_setting("saved_per_user"):
+                raise ReportingError("Vous avez trop d'états enregistrés : supprimez-en un.")
+            item = ReportingSavedQuery(owner_id=self.user.pk, scope=self.scope)
+        item.title, item.question = title, _text(question, MAX_QUESTION) or item.question
+        item.spec = validate_spec(raw, self.user, self.scope).clean
+        item.save()
+        self._audit("report_assistant.save", EventType.DATA_UPDATE if pk else EventType.DATA_CREATE, id=item.pk, title=title, spec=item.spec)
+        return self._saved_json(item)
+
+    def rename(self, pk: Any, title: Any) -> dict:
+        item = self._own(pk)
+        item.title = _text(title, MAX_TITLE)
+        if not item.title:
+            raise ReportingError("Donnez un titre à l'état.")
+        item.save(update_fields=["title", "updated_at"])
+        return self._saved_json(item)
+
+    def delete(self, pk: Any) -> None:
+        item = self._own(pk)
+        self._audit("report_assistant.delete", EventType.DATA_DELETE, id=item.pk, title=item.title)
+        item.delete()
+
+    def _build_workbook(self, title: str, raw: Any, *, item_id: Any = None) -> tuple[str, dict[str, list[list]]]:
+        self._require_access()
+        self._count_run()
+        spec = validate_spec(raw, self.user, self.scope)
+        result = run_spec(spec, self.user, maximum=MAX_LIMIT)
+        rows = [[("Oui" if value else "Non") if isinstance(value, bool) else value for value in row] for row in result["rows"]]
+        sheet = [[column["label"] for column in result["columns"]], *rows]
+        if result["total"]:
+            total = ["" if value is None else value for value in result["total"]]
+            sheet.append([total[0] if total[0] != "" else "TOTAL", *total[1:]])
+        criteria = [["État", title], *[line.split(" : ", 1) for line in describe(spec)], ["Lignes", len(rows)]]
+        if result["truncated"]:
+            notice = f"Résultat tronqué : seules les {MAX_LIMIT} premières lignes figurent ici. Ajoutez un filtre."
+            sheet.append([notice])
+            criteria.append(["Attention", notice])
+        self._audit("report_assistant.export", EventType.DATA_EXPORT, id=item_id, title=title, rows=len(rows), spec=spec.clean)
+        return title, {"État": sheet, "Critères": [["Critère", "Valeur"], *criteria]}
+
+    def workbook(self, pk: Any) -> tuple[str, dict[str, list[list]]]:
+        """Sheets of a saved report, recomputed now with the reader's current rights."""
+        item = self._own(pk)
+        return self._build_workbook(item.title, item.spec, item_id=item.pk)
+
+    def workbook_for_spec(self, raw: Any, title: Any = "État") -> tuple[str, dict[str, list[list]]]:
+        """Sheets of an unsaved preview spec, validated and executed with the caller's current rights."""
+        safe_title = _text(title, MAX_TITLE) or "État"
+        return self._build_workbook(safe_title, raw)
+
+
+__all__ = ["ReportAssistant"]

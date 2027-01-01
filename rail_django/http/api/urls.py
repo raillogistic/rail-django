@@ -9,6 +9,7 @@ from rail_django.extensions.tasks import get_task_urls
 from rail_django.extensions.templating import template_urlpatterns
 from rail_django.extensions.excel import excel_urlpatterns
 from rail_django.extensions.importing.urls import importing_urlpatterns
+from rail_django.extensions.reporting.assistant.views import report_assistant_urlpatterns
 from .views import (
     ProtectedMediaAPIView,
     SchemaDetailAPIView,
@@ -66,3 +67,4 @@ urlpatterns += get_task_urls()
 urlpatterns += template_urlpatterns()
 urlpatterns += excel_urlpatterns()
 urlpatterns += importing_urlpatterns()
+urlpatterns += report_assistant_urlpatterns()

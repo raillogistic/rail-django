@@ -22,6 +22,7 @@ These modules support asynchronous processing and external system integration.
 - [GraphQL subscriptions](subscriptions.md)
 - [Background tasks](tasks.md)
 - [Reporting](reporting.md)
+- [Report assistant](report-assistant.md)
 
 ## Operational controls
 

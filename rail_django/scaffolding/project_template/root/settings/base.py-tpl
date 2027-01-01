@@ -324,7 +324,20 @@ RAIL_DJANGO_REPORTING = {
     "viewer_roles": ["sales_viewer"],
     "author_roles": ["report_manager"],
     "admin_roles": ["report_manager"],
+    # AI report assistant. What it may read: the apps' `report_sources.py`.
+    "assistant": {
+        "provider": "root.report_ai.ask",
+        "available": "root.report_ai.is_ready",
+        # Days and months of the users, not of the server.
+        "time_zone": env("REPORT_TIME_ZONE", default=TIME_ZONE),
+        "questions_per_hour": env.int("AI_QUESTIONS_PER_HOUR", default=20),
+    },
 }
+
+# OpenAI-compatible server used by `root/report_ai.py`. Empty = assistant hidden.
+AI_BASE_URL = env("AI_BASE_URL", default="")
+AI_MODEL = env("AI_MODEL", default="")
+AI_API_KEY = env("AI_API_KEY", default="")
 
 
 # Rail Django Configuration
@@ -365,10 +378,12 @@ RAIL_DJANGO_GRAPHQL = {
         # List of custom query extension classes to add
         "query_extensions": [
                "rail_django.extensions.reporting.ReportingQuery",
+               "rail_django.extensions.reporting.assistant.schema.ReportAssistantQuery",
         ],
         "mutation_extensions": [
             "apps.users.mutations.UsersMutations",
             "rail_django.extensions.reporting.ReportingMutation",
+            "rail_django.extensions.reporting.assistant.schema.ReportAssistantMutation",
         ],
         # Allowlist root query fields (None = no filtering)
         "query_field_allowlist": None,

@@ -1,0 +1,33 @@
+"""AI of the report assistant: any OpenAI-compatible server (AI_* environment variables).
+
+It receives the question and the names of the readable columns, never a row or an amount.
+"""
+
+import json
+
+import requests
+from django.conf import settings
+
+TIMEOUT_SECONDS = 60  # someone is waiting in front of the screen
+
+
+def is_ready():
+    """The assistant stays hidden until a server and a model are configured."""
+    return bool(settings.AI_BASE_URL and settings.AI_MODEL)
+
+
+def ask(messages):
+    """Return the JSON object answered by the model."""
+    response = requests.post(
+        f"{settings.AI_BASE_URL.rstrip('/')}/chat/completions",
+        # A local server may need no key.
+        headers={"Authorization": f"Bearer {settings.AI_API_KEY}"} if settings.AI_API_KEY else None,
+        json={
+            "model": settings.AI_MODEL,
+            "messages": messages,
+            "response_format": {"type": "json_object"},
+        },
+        timeout=TIMEOUT_SECONDS,
+    )
+    response.raise_for_status()
+    return json.loads(response.json()["choices"][0]["message"]["content"])
