@@ -18,6 +18,16 @@ NAME = re.compile(r"^(?!.*__)[a-z][a-z0-9_]{0,59}$")
 KINDS = {"text", "number", "money", "date", "datetime", "boolean", "choice"}
 NUMERIC = {"number", "money"}
 DATES = {"date", "datetime"}
+FORBIDDEN_FIELD_NAMES = frozenset({
+    "rib",
+    "iban",
+    "password",
+    "api_key",
+    "smtp_password",
+    "host_password",
+    "fcm_token",
+})
+_NON_TABULAR_FIELD_TYPES = (models.FileField, models.BinaryField, models.JSONField)
 
 
 @dataclass(frozen=True)
@@ -32,6 +42,8 @@ class SourceField:
     choices: tuple[tuple[Any, str], ...] = ()
     # Set by ``ReportSource``: False when ``path`` is an annotation of ``annotate``.
     is_model_path: bool = True
+    # Optional: who may read this column, when fewer people than its source.
+    access: Optional[Callable[[Any], bool]] = None
 
 
 @dataclass(frozen=True)
@@ -59,7 +71,71 @@ class ReportSource:
     annotate: Optional[Callable[[models.QuerySet, Any], models.QuerySet]] = None
     always_group_by: tuple[str, ...] = ()
     examples: tuple[tuple[str, dict], ...] = ()
+    ignored_fields: tuple[str, ...] = ()
     by_name: dict[str, SourceField] = field(default_factory=dict, compare=False)
+
+    @classmethod
+    def from_model(
+        cls,
+        *,
+        code: str,
+        title: str,
+        model: type[models.Model],
+        scopes: tuple[str, ...],
+        access: Callable[[Any], bool],
+        fields: tuple[Any, ...],
+        description: str = "",
+        annotate: Optional[Callable[[models.QuerySet, Any], models.QuerySet]] = None,
+        always_group_by: tuple[str, ...] = (),
+        examples: tuple[tuple[str, dict], ...] = (),
+        ignored_fields: tuple[str, ...] = (),
+        field_labels: Optional[dict[str, str]] = None,
+        field_help: Optional[dict[str, str]] = None,
+    ) -> "ReportSource":
+        """Build a source from explicit field names/paths, inheriting model metadata."""
+        labels = field_labels or {}
+        helps = field_help or {}
+        resolved_fields: list[SourceField] = []
+        for entry in fields:
+            if isinstance(entry, SourceField):
+                resolved_fields.append(
+                    SourceField(
+                        name=entry.name,
+                        label=entry.label or labels.get(entry.name, ""),
+                        path=entry.path,
+                        kind=entry.kind,
+                        help=entry.help or helps.get(entry.name, ""),
+                        choices=entry.choices,
+                        is_model_path=entry.is_model_path,
+                        access=entry.access,
+                    )
+                )
+                continue
+            if isinstance(entry, str):
+                name, path = entry, entry
+            elif isinstance(entry, tuple) and len(entry) == 2 and all(isinstance(part, str) for part in entry):
+                name, path = entry
+            else:
+                raise ImproperlyConfigured(f"{code}: invalid field entry {entry!r} in from_model().")
+            column = _model_field(model, path)
+            if column is None:
+                raise ImproperlyConfigured(f"{code}: '{path}' is not a model field; use SourceField with kind for computed columns.")
+            label = labels.get(name) or _default_label(column)
+            help_text = helps.get(name) or str(getattr(column, "help_text", "") or "").strip()
+            resolved_fields.append(SourceField(name=name, label=label, path=path, help=help_text))
+        return cls(
+            code=code,
+            title=title,
+            model=model,
+            scopes=scopes,
+            access=access,
+            fields=tuple(resolved_fields),
+            description=description,
+            annotate=annotate,
+            always_group_by=always_group_by,
+            examples=examples,
+            ignored_fields=tuple(ignored_fields),
+        )
 
 
 _sources: dict[str, ReportSource] = {}
@@ -107,10 +183,25 @@ def _kind_of(column: models.Field) -> str:
     raise ImproperlyConfigured(f"Type of '{column.name}' is not supported in a report.")
 
 
+def _default_label(column: models.Field) -> str:
+    text = str(getattr(column, "verbose_name", "") or column.name).strip()
+    if not text:
+        return column.name
+    return text[0].upper() + text[1:] if text[0].islower() else text
+
+
+def _is_forbidden_path(name: str, path: str) -> bool:
+    if name.lower() in FORBIDDEN_FIELD_NAMES:
+        return True
+    return any(segment.lower() in FORBIDDEN_FIELD_NAMES for segment in path.split("__"))
+
+
 def _resolve(source: ReportSource, item: SourceField) -> SourceField:
     if not NAME.fullmatch(item.name):
         raise ImproperlyConfigured(f"{source.code}: invalid column name '{item.name}'.")
     path = item.path or item.name
+    if _is_forbidden_path(item.name, path):
+        raise ImproperlyConfigured(f"{source.code}: forbidden field '{path}'.")
     column = _model_field(source.model, path)
     if column is None and not (source.annotate and item.kind):
         raise ImproperlyConfigured(f"{source.code}: '{path}' is not a column; a computed one needs `annotate` and a kind.")
@@ -121,6 +212,7 @@ def _resolve(source: ReportSource, item: SourceField) -> SourceField:
     return SourceField(
         name=item.name, label=item.label, path=path, kind=kind, help=item.help,
         choices=tuple((value, str(text)) for value, text in choices), is_model_path=column is not None,
+        access=item.access,
     )
 
 
@@ -134,17 +226,49 @@ def register_source(source: ReportSource) -> ReportSource:
         raise ImproperlyConfigured(
             f"Report source '{source.code}': {source.model.__name__} needs `filter_reporting_queryset(queryset, user)`."
         )
+    concrete_names = {f.name for f in source.model._meta.concrete_fields}
+    unknown_ignored = set(source.ignored_fields) - concrete_names
+    if unknown_ignored:
+        raise ImproperlyConfigured(
+            f"Report source '{source.code}': unknown field(s) in `ignored_fields`: {sorted(unknown_ignored)}."
+        )
     by_name = {item.name: _resolve(source, item) for item in source.fields}
     if len(by_name) != len(source.fields) or not by_name:
         raise ImproperlyConfigured(f"Report source '{source.code}': no column, or a name used twice.")
     if not set(source.always_group_by) <= set(by_name):
         raise ImproperlyConfigured(f"Report source '{source.code}': unknown column in `always_group_by`.")
     resolved = ReportSource(
-        **{name: getattr(source, name) for name in ("code", "title", "model", "scopes", "access", "description", "annotate", "always_group_by", "examples")},
+        **{
+            name: getattr(source, name)
+            for name in ("code", "title", "model", "scopes", "access", "description", "annotate", "always_group_by", "examples", "ignored_fields")
+        },
         fields=tuple(by_name.values()), by_name=by_name,
     )
     _sources[source.code] = resolved
     return resolved
+
+
+def _is_auto_ignored(column: models.Field) -> bool:
+    return (
+        column.primary_key
+        or bool(getattr(column, "parent_link", False))
+        or bool(getattr(column, "auto_now", False))
+        or bool(getattr(column, "auto_now_add", False))
+        or isinstance(column, _NON_TABULAR_FIELD_TYPES)
+        or column.name.lower() in FORBIDDEN_FIELD_NAMES
+    )
+
+
+def unlisted_model_fields(source: ReportSource) -> set[str]:
+    """Concrete non-technical model fields neither declared in `fields` nor listed in `ignored_fields`."""
+    covered = set(source.ignored_fields) | {
+        item.path.split("__")[0] for item in source.fields if item.is_model_path
+    }
+    return {
+        column.name
+        for column in source.model._meta.concrete_fields
+        if not _is_auto_ignored(column) and column.name not in covered
+    }
 
 
 def readable_fields(source: ReportSource, user: Any) -> dict[str, SourceField]:
@@ -153,7 +277,7 @@ def readable_fields(source: ReportSource, user: Any) -> dict[str, SourceField]:
 
     return {
         name: item for name, item in source.by_name.items()
-        if not item.is_model_path or is_path_readable(user, source.model, item.path)
+        if (item.access is None or item.access(user) is True) and (not item.is_model_path or is_path_readable(user, source.model, item.path))
     }
 
 
@@ -169,4 +293,12 @@ def allowed_sources(user: Any, scope: str) -> dict[str, ReportSource]:
     }
 
 
-__all__ = ["ReportSource", "SourceField", "allowed_sources", "readable_fields", "register_source"]
+__all__ = [
+    "FORBIDDEN_FIELD_NAMES",
+    "ReportSource",
+    "SourceField",
+    "allowed_sources",
+    "readable_fields",
+    "register_source",
+    "unlisted_model_fields",
+]

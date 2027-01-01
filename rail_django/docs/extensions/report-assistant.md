@@ -65,6 +65,8 @@ The AI knows nothing of your business except what the source tells it:
 
 - `description`: what one row is, the words users say and what they mean here, the usual
   filters, and which other source to prefer for another need.
+- `access` on a column hides it from users of the source who must not read it.
+- An empty report names the filter that matches nothing. On PostgreSQL, text filters ignore case and accents.
 - `help` on every column: meaning of each status, what an empty value means, which date or
   amount to use by default. The codes of a `choice` are listed for you.
 - `examples`: real requests with the right form. The form is checked with the user's rights

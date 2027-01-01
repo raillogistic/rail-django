@@ -12,6 +12,8 @@ from datetime import date, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Any, Optional
 
+from django.conf import settings
+
 from ..types import ReportingError
 from .sources import DATES, NUMERIC, ReportSource, SourceField, allowed_sources, readable_fields
 
@@ -25,9 +27,10 @@ MAX_LIMIT = 5000
 GRAINS = {"day": "jour", "month": "mois", "quarter": "trimestre", "year": "année"}
 FUNCTIONS = {"sum": "somme", "avg": "moyenne", "min": "minimum", "max": "maximum", "count": "nombre"}
 PERIODS = {
-    "today": "aujourd'hui", "this_month": "ce mois", "last_month": "le mois dernier", "this_year": "cette année",
+    "today": "aujourd'hui", "this_week": "cette semaine", "last_week": "la semaine dernière", "this_month": "ce mois", "last_month": "le mois dernier",
+    "this_quarter": "ce trimestre", "last_quarter": "le trimestre dernier", "this_year": "cette année",
     "last_year": "l'année dernière", "last_30_days": "les 30 derniers jours", "last_90_days": "les 90 derniers jours",
-    "last_12_months": "les 12 derniers mois",
+    "last_12_months": "les 12 derniers mois", "next_30_days": "les 30 prochains jours", "next_90_days": "les 90 prochains jours",
 }
 _ORDER = {"gt", "gte", "lt", "lte", "between"}
 OPERATORS = {
@@ -206,7 +209,11 @@ def validate_spec(raw: Any, user: Any, scope: str, sources: Optional[dict[str, R
     fields = readable_fields(source, user)
 
     columns: dict[str, Column] = {}
-    for item in [*_list(raw.get("columns"), MAX_COLUMNS, "Colonnes"), *source.always_group_by]:
+    # The period shown as columns is a grouping too, even when the form forgets to repeat it.
+    listed, pivoted = _list(raw.get("columns"), MAX_COLUMNS, "Colonnes"), raw.get("pivot")
+    if isinstance(pivoted, str) and not any(str(item).partition(".")[0] == pivoted.partition(".")[0] for item in listed):
+        listed = [*listed, pivoted]
+    for item in [*listed, *source.always_group_by]:
         name, _, grain = item.partition(".") if isinstance(item, str) else (item, "", "")
         target = fields[_name(name, fields, "Colonne")]
         if grain and (grain not in GRAINS or target.kind not in DATES):
@@ -286,6 +293,18 @@ def period_bounds(period: str, today: date) -> tuple[date, date]:
         return today, today
     if period == "this_month":
         return month, (month + timedelta(days=31)).replace(day=1) - timedelta(days=1)
+    if period in ("this_week", "last_week"):
+        # FIRST_DAY_OF_WEEK: 0 is Sunday, as in Django.
+        start = today - timedelta(days=(today.isoweekday() - settings.FIRST_DAY_OF_WEEK) % 7 + (7 if period == "last_week" else 0))
+        return start, start + timedelta(days=6)
+    if period in ("this_quarter", "last_quarter"):
+        start = month.replace(month=(today.month - 1) // 3 * 3 + 1)
+        if period == "last_quarter":
+            end = start - timedelta(days=1)
+            return end.replace(month=end.month - 2, day=1), end
+        return start, (start + timedelta(days=92)).replace(day=1) - timedelta(days=1)
+    if period in ("next_30_days", "next_90_days"):
+        return today, today + timedelta(days=29 if period == "next_30_days" else 89)
     if period == "last_month":
         end = month - timedelta(days=1)
         return end.replace(day=1), end
@@ -314,6 +333,12 @@ def _value_text(condition: Condition) -> str:
     return one(condition.value)
 
 
+def condition_text(condition: Condition) -> str:
+    if condition.op == "is_empty":
+        return f"{condition.target.label} {'vide' if condition.value else 'renseigné'}"
+    return f"{condition.target.label} {OPERATOR_LABELS[condition.op]} {_value_text(condition)}"
+
+
 def describe(spec: Spec) -> list[str]:
     """What the server will really run, in French. Never written by the AI."""
     lines = [f"Données : {spec.source.title}"]
@@ -324,10 +349,7 @@ def describe(spec: Spec) -> list[str]:
     if spec.pivot:
         lines.append(f"Présentation : {spec.pivot.label} en colonnes, puis total et moyenne par {GRAINS[spec.pivot.grain]} affiché")
     for condition in [*spec.filters, *spec.having]:
-        if condition.op == "is_empty":
-            lines.append(f"Filtre : {condition.target.label} {'vide' if condition.value else 'renseigné'}")
-        else:
-            lines.append(f"Filtre : {condition.target.label} {OPERATOR_LABELS[condition.op]} {_value_text(condition)}")
+        lines.append(f"Filtre : {condition_text(condition)}")
     labels = {item.key: item.label for item in [*spec.columns, *spec.measures]}
     if spec.sort:
         lines.append("Tri : " + ", ".join(f"{labels[key]} ({'décroissant' if desc else 'croissant'})" for key, desc in spec.sort))
@@ -336,4 +358,4 @@ def describe(spec: Spec) -> list[str]:
     return lines
 
 
-__all__ = ["Spec", "describe", "period_bounds", "validate_spec"]
+__all__ = ["Spec", "condition_text", "describe", "period_bounds", "validate_spec"]

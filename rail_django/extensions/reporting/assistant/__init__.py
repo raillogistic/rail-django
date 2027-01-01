@@ -5,6 +5,6 @@ The AI only fills in a form of catalogue names; ``spec.py`` checks it and ``runn
 runs it with the rights of the person who asks. See ``docs/extensions/report-assistant.md``.
 """
 
-from .sources import ReportSource, SourceField, register_source
+from .sources import FORBIDDEN_FIELD_NAMES, ReportSource, SourceField, register_source, unlisted_model_fields
 
-__all__ = ["ReportSource", "SourceField", "register_source"]
+__all__ = ["FORBIDDEN_FIELD_NAMES", "ReportSource", "SourceField", "register_source", "unlisted_model_fields"]

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import datetime, time, timedelta
 from decimal import Decimal
 from typing import Any
@@ -11,13 +12,13 @@ from zoneinfo import ZoneInfo
 
 from django.conf import settings
 from django.db import DatabaseError, OperationalError, connections, transaction
-from django.db.models import Avg, Count, F, Max, Min, Q, Sum
+from django.db.models import Avg, Count, F, Func, Max, Min, Q, Sum, TextField
 from django.db.models.functions import TruncDay, TruncMonth, TruncQuarter, TruncYear
 from django.utils import timezone
 
 from ..types import ReportingError
 from .config import assistant_setting
-from .spec import GRAINS, MAX_LIMIT, Column, Condition, Spec, period_bounds
+from .spec import GRAINS, MAX_LIMIT, Column, Condition, Spec, condition_text, period_bounds
 
 logger = logging.getLogger(__name__)
 
@@ -26,7 +27,20 @@ MAX_PERIODS = 36
 TIMEOUT_MS = 10_000
 _TRUNC = {"day": TruncDay, "month": TruncMonth, "quarter": TruncQuarter, "year": TruncYear}
 _AGGREGATES = {"sum": Sum, "avg": Avg, "min": Min, "max": Max}
+_FOLDED_OPS = {"eq", "in", "contains", "starts_with"}
 _LOOKUPS = {"eq": "exact", "in": "in", "gt": "gt", "gte": "gte", "lt": "lt", "lte": "lte", "contains": "icontains", "starts_with": "istartswith"}
+
+
+# Capitals too: a database in the « C » locale does not lower « É ».
+_ACCENTS = ("àâäáãåçéèêëíìîïñóòôöõúùûüýÿÀÂÄÁÃÅÇÉÈÊËÍÌÎÏÑÓÒÔÖÕÚÙÛÜÝŸ", "aaaaaaceeeeiiiinooooouuuuyy" * 2)
+
+
+class _Folded(Func):
+    """Lower case without accents, so that « electricite » finds « Électricité »."""
+
+    function = "TRANSLATE"
+    template = "TRANSLATE(LOWER((%(expressions)s)::text), '" + _ACCENTS[0] + "', '" + _ACCENTS[1] + "')"
+    output_field = TextField()
 
 
 def _zone() -> ZoneInfo:
@@ -90,8 +104,16 @@ def _rows_of(spec: Spec, user: Any) -> Any:
     queryset = model._default_manager.filter(pk__in=visible.order_by().values("pk"))
     if source.annotate:
         queryset = source.annotate(queryset, user)
-    for condition in spec.filters:
-        queryset = queryset.filter(_q(condition, condition.target.path))
+    for index, condition in enumerate(spec.filters):
+        path = condition.target.path
+        if condition.target.kind == "text" and condition.op in _FOLDED_OPS and connections[queryset.db].vendor == "postgresql":
+            path = f"_folded{index}"
+            queryset = queryset.alias(**{path: _Folded(F(condition.target.path))})
+            fold = str.maketrans(*_ACCENTS)
+            value = condition.value
+            value = [v.lower().translate(fold) for v in value] if isinstance(value, list) else value.lower().translate(fold)
+            condition = replace(condition, value=value)
+        queryset = queryset.filter(_q(condition, path))
     return queryset.order_by()
 
 
@@ -228,6 +250,24 @@ def _pivoted(spec: Spec, rows: list[list]) -> tuple[list[dict], list[list], list
     return columns, lines, total
 
 
+def empty_reason(spec: Spec, user: Any) -> str:
+    """Why a report is empty: the filters that match no record at all, tried one by one."""
+    alone = []
+    try:
+        for condition in spec.filters[:8]:
+            queryset = _rows_of(replace(spec, filters=[condition]), user)
+            with _read_only(queryset.db):
+                if not queryset.exists():
+                    alone.append(condition)
+    except DatabaseError:  # only an explanation: the empty report stays valid
+        return ""
+    if alone:
+        return "Aucune donnée ne correspond à : " + " ; ".join(condition_text(item) for item in alone) + "."
+    if len(spec.filters) > 1:
+        return "Chaque filtre trouve des données, mais aucune ligne ne les remplit tous à la fois. Retirez-en un."
+    return ""
+
+
 def run_spec(spec: Spec, user: Any, *, maximum: int = PREVIEW_ROWS) -> dict:
     """Return the columns, rows and total of a report, at most ``maximum`` rows."""
     wanted = min(spec.limit or maximum, maximum)
@@ -258,4 +298,4 @@ def run_spec(spec: Spec, user: Any, *, maximum: int = PREVIEW_ROWS) -> dict:
     }
 
 
-__all__ = ["PREVIEW_ROWS", "run_spec"]
+__all__ = ["PREVIEW_ROWS", "empty_reason", "run_spec"]

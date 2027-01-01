@@ -23,7 +23,7 @@ from ..models import ReportingSavedQuery
 from ..types import ReportingError
 from .config import assistant_provider, assistant_setting
 from .prompt import build_improve_messages, build_messages
-from .runner import run_spec
+from .runner import empty_reason, run_spec
 from .sources import allowed_sources
 from .spec import MAX_LIMIT, describe, validate_spec
 
@@ -109,6 +109,15 @@ class ReportAssistant:
         return {
             "enabled": bool(self.sources) and assistant_provider() is not None,
             "sources": [source.title for source in self.sources.values()],
+            "sourceDetails": [
+                {
+                    "code": source.code,
+                    "title": source.title,
+                    "description": source.description,
+                    "examples": [question for question, _ in source.examples[:3]],
+                }
+                for source in self.sources.values()
+            ],
             "saved": [self._saved_json(item) for item in self._saved()],
         }
 
@@ -117,6 +126,9 @@ class ReportAssistant:
     def _result(self, raw: Any) -> dict:
         spec = validate_spec(raw, self.user, self.scope)
         result = run_spec(spec, self.user)
+        # Without columns, an empty selection still gives one row of zeros.
+        if not result["rows"] or (not spec.columns and not any(result["rows"][0])):
+            result["notice"] = empty_reason(spec, self.user)
         result["rows"] = [[_json(value) for value in row] for row in result["rows"]]
         result["total"] = result["total"] and [_json(value) for value in result["total"]]
         return {"spec": spec.clean, "summary": describe(spec), "result": result}

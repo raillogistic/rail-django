@@ -1,5 +1,6 @@
 """Report assistant: whatever the form says, a user only gets what they may read."""
 
+from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
 
@@ -10,10 +11,10 @@ from django.contrib.auth.models import AnonymousUser
 from django.core.cache import cache
 from django.core.exceptions import ImproperlyConfigured
 from django.db.models import F
-from django.test import Client as HttpClient
+from django.test import Client as HttpClient, override_settings
 
 from rail_django.extensions.reporting.assistant import sources as catalog
-from rail_django.extensions.reporting.assistant.prompt import build_messages
+from rail_django.extensions.reporting.assistant.prompt import build_messages, describe_sources
 from rail_django.extensions.reporting.assistant.runner import run_spec
 from rail_django.extensions.reporting.assistant.service import ReportAssistant
 from rail_django.extensions.reporting.assistant.sources import ReportSource, SourceField, register_source
@@ -162,6 +163,47 @@ def test_period_bounds():
     assert period_bounds("last_month", date(2027, 1, 1)) == (date(2026, 12, 1), date(2026, 12, 31))
     assert period_bounds("this_month", date(2028, 2, 29)) == (date(2028, 2, 1), date(2028, 2, 29))
     assert period_bounds("last_30_days", date(2027, 1, 30)) == (date(2027, 1, 1), date(2027, 1, 30))
+    assert period_bounds("this_quarter", date(2027, 5, 31)) == (date(2027, 4, 1), date(2027, 6, 30))
+    assert period_bounds("last_quarter", date(2027, 1, 1)) == (date(2026, 10, 1), date(2026, 12, 31))
+    assert period_bounds("last_quarter", date(2027, 12, 31)) == (date(2027, 7, 1), date(2027, 9, 30))
+    assert period_bounds("next_30_days", date(2027, 1, 1)) == (date(2027, 1, 1), date(2027, 1, 30))
+    # Friday 1 January 2027; weeks start on Sunday unless FIRST_DAY_OF_WEEK says otherwise.
+    assert period_bounds("this_week", date(2027, 1, 1)) == (date(2026, 12, 27), date(2027, 1, 2))
+    assert period_bounds("last_week", date(2026, 12, 27)) == (date(2026, 12, 20), date(2026, 12, 26))
+    with override_settings(FIRST_DAY_OF_WEEK=1):
+        assert period_bounds("this_week", date(2027, 1, 3)) == (date(2026, 12, 28), date(2027, 1, 3))
+
+
+def test_the_period_in_columns_need_not_be_repeated():
+    spec = validate_spec({**GOOD, "pivot": "created.month", "sort": [{"by": "created_month"}]}, person("ann"), "shop")
+    assert spec.clean["columns"] == ["category", "created.month"] and spec.pivot.key == "created_month"
+
+
+def test_a_column_can_be_kept_for_fewer_people(monkeypatch):
+    source = catalog._sources["products"]
+    register_source(replace(source, fields=(*source.fields, SourceField("cost", "Coût", path="cost_price", access=lambda user: user.username == "boss")), by_name={}))
+    form = {"source": "products", "columns": ["cost"]}
+    assert len(rows(person("boss"), form)) >= 1
+    with pytest.raises(ReportingError):
+        validate_spec(form, person("ann"), "shop")
+    assert "Coût" not in describe_sources(catalog.allowed_sources(person("bob"), "shop"), person("eve"))
+
+
+def test_an_empty_report_says_which_filter_matches_nothing():
+    boss, ann = person("boss"), person("ann")
+
+    def notice(user, *filters):
+        return assistant(user).run({"source": "products", "columns": ["name"], "filters": list(filters)})["result"].get("notice")
+
+    lost, cheap = {"field": "name", "op": "eq", "value": "15"}, {"field": "price", "op": "lt", "value": 6}
+    assert notice(ann, lost, cheap) == "Aucune donnée ne correspond à : Produit est 15."
+    assert "tous à la fois" in notice(ann, {"field": "name", "op": "eq", "value": "Vis"}, cheap)
+    assert notice(ann, cheap) is None
+    # A forbidden record looks exactly like one that does not exist.
+    secret = {"field": "name", "op": "eq", "value": SECRET}
+    assert notice(ann, secret) == f"Aucune donnée ne correspond à : Produit est {SECRET}." and notice(boss, secret) is None
+    total = assistant(ann).run({"source": "products", "measures": [{"function": "count"}], "filters": [lost]})["result"]
+    assert "Produit est 15" in total["notice"]
 
 
 # --- Attacks ------------------------------------------------------------------------------
@@ -532,3 +574,52 @@ def test_report_assistant_run_graphql_query_and_provider_passed_once(monkeypatch
     monkeypatch.setattr(svc, "assistant_provider", flipping_provider)
     assert assistant(user).ask("test")["action"] == "refuse"
     assert calls["n"] == 1
+
+
+def test_forbidden_field_names_rejected_without_substring_false_positives():
+    from rail_django.extensions.reporting.assistant import FORBIDDEN_FIELD_NAMES
+
+    for bad in ("rib", "iban", "password", "api_key", "smtp_password", "host_password", "fcm_token"):
+        assert bad in FORBIDDEN_FIELD_NAMES
+        with pytest.raises(ImproperlyConfigured, match="forbidden field"):
+            register_source(ReportSource(
+                code=f"bad_{bad}", title="Bad", model=Product, scopes=("shop",), access=lambda user: True,
+                annotate=lambda qs, user: qs,
+                fields=(SourceField(bad, "Bad", kind="text"),),
+            ))
+    # Substring containing "rib" (e.g. distribution_mode) must NOT be blocked.
+    ok_source = register_source(ReportSource(
+        code="dist_ok", title="Distribution", model=Product, scopes=("shop",), access=lambda user: True,
+        annotate=lambda qs, user: qs,
+        fields=(SourceField("distribution_mode", "Mode de distribution", kind="text"),),
+    ))
+    assert "distribution_mode" in ok_source.by_name
+
+
+def test_from_model_and_unlisted_model_fields():
+    from rail_django.extensions.reporting.assistant import unlisted_model_fields
+
+    src = register_source(ReportSource.from_model(
+        code="products_auto", title="Produits", model=Product, scopes=("shop",), access=lambda user: True,
+        fields=("name", "price", ("category", "category__name"), SourceField("margin", "Marge", kind="money")),
+        annotate=lambda qs, user: qs.annotate(margin=F("price") - F("cost_price")),
+        field_labels={"name": "Produit"},
+        field_help={"name": "Nom du produit."},
+        ignored_fields=("cost_price", "inventory_count"),
+    ))
+    assert src.by_name["name"].label == "Produit"
+    assert src.by_name["name"].help == "Nom du produit."
+    assert src.by_name["price"].kind == "money"
+    assert src.by_name["category"].path == "category__name"
+    assert "name" not in unlisted_model_fields(src)
+    assert "cost_price" not in unlisted_model_fields(src)
+    assert "id" not in unlisted_model_fields(src)
+    state = assistant(person("ann")).state()
+    assert any(detail["code"] == "products" and detail["examples"] for detail in state["sourceDetails"])
+
+    with pytest.raises(ImproperlyConfigured, match="ignored_fields"):
+        register_source(ReportSource.from_model(
+            code="bad_ignore", title="Bad", model=Product, scopes=("shop",), access=lambda user: True,
+            fields=("name",),
+            ignored_fields=("does_not_exist",),
+        ))
